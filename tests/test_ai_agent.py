@@ -1,6 +1,6 @@
 """Unit tests for the AI instruction-parsing agent (no live API calls)."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from src.modules.ai_agent import ParsedInstruction, AIAgent
 from src.modules.firecrawl_scraper import FirecrawlScraper
@@ -63,26 +63,40 @@ def test_aiagent_falls_back_to_ollama_when_groq_fails():
         '"elements_to_watch":["price"],"description":"monitor price",'
         '"keywords":["price"],"focus":"price"}'
     )
+    mock_ollama = MagicMock()
+    mock_ollama.chat.completions.create.return_value = _make_response(content)
+    agent.ollama_client = mock_ollama
+
     with patch.object(
         agent.client.chat.completions,
         "create",
         side_effect=RuntimeError("429 rate limit"),
-    ), patch.object(
-        agent.ollama_client.chat.completions,
-        "create",
-        return_value=type(
-            "Response",
-            (),
-            {"choices": [type("Choice", (), {"message": type("Message", (), {"content": content})()})()]},
-        )(),
     ):
         result = agent.parse_instruction(
             "Monitor the price at http://127.0.0.1:9000/monitor-test.html"
         )
 
+    mock_ollama.chat.completions.create.assert_called_once()
     assert result.success is True
     assert result.focus == "price"
     assert result.url == "http://127.0.0.1:9000/monitor-test.html"
+
+
+def test_aiagent_handles_unavailable_ollama_gracefully():
+    agent = AIAgent(api_key="fake-key")
+    agent.ollama_client = None
+
+    with patch.object(
+        agent.client.chat.completions,
+        "create",
+        side_effect=RuntimeError("429 rate limit"),
+    ):
+        result = agent.parse_instruction(
+            "Monitor the price at http://127.0.0.1:9000/monitor-test.html"
+        )
+
+    assert result.success is False
+    assert "429 rate limit" in (result.error or "")
 
 
 def test_deterministic_result_supports_non_stock_monitoring_categories():

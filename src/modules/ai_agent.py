@@ -202,7 +202,7 @@ Respond ONLY with valid JSON and no additional text."""
             
             return result
             
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
             logger.error("LLM response JSON parsing failed")
             fallback = self._parse_with_ollama(instruction, prompt, deterministic_url)
             if fallback is not None:
@@ -217,7 +217,7 @@ Respond ONLY with valid JSON and no additional text."""
                 error=f"JSON parsing error: {str(e)}"
             )
         
-        except Exception:
+        except Exception as e:
             logger.error("Instruction parsing failed")
             fallback = self._parse_with_ollama(instruction, prompt, deterministic_url)
             if fallback is not None:
@@ -277,7 +277,7 @@ Respond ONLY with valid JSON and no additional text."""
                 if selected in {item["url"] for item in candidates}:
                     return selected
                 logger.warning("%s selected a URL outside the search candidates", provider)
-            except Exception:
+            except Exception as e:
                 logger.exception("%s search-result selection failed", provider)
         return None
 
@@ -322,7 +322,7 @@ Respond ONLY with valid JSON and no additional text."""
                 raw_instruction=instruction,
                 focus=parsed_data.get("focus", ""),
             )
-        except Exception:
+        except Exception as e:
             logger.error("Ollama fallback failed for instruction parsing")
             return None
 

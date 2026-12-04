@@ -26,6 +26,7 @@ jobs:
           pip install -r requirements.txt -r requirements-api.txt
 
       - name: Run tests
-        run: |
-          # MCP reads MCP_API_KEY at import time (deny-by-default), so provide one.
-          MCP_API_KEY=ci-test-key python -m pytest -q
+        env:
+          MCP_API_KEY: ci-test-key
+          SECRET_KEY: ci-only-test-secret-key-not-for-production-123456789
+        run: python -m pytest -q
