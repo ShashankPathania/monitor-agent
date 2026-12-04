@@ -1,0 +1,38 @@
+# Secrets and local credentials. Keep safe templates available.
+**/.env
+**/.env.*
+!**/.env.example
+**/*credentials*.json
+**/*token*.json
+**/secrets
+**/secrets/**
+**/*.secret
+**/*.secrets
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/credentials.json
+**/token.json
+**/service_account.json
+
+# Dependencies, repository metadata, caches, and generated output.
+.git
+**/.git
+**/node_modules
+**/.next
+**/out
+**/.vercel
+**/coverage
+**/*.tsbuildinfo
+**/*.log
+**/*.tmp
+**/*.bak
+**/.cache
+**/.DS_Store
+
+# Local runtime data.
+**/uploads
+**/screenshots
+**/artifacts
+**/runtime
