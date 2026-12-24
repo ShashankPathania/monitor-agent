@@ -14,20 +14,27 @@ DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR}/monitor.db")
 
 
 def create_database_engine(database_url: str) -> Engine:
-    connect_args = (
-        {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    )
+    is_sqlite = database_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
     database_engine = create_engine(
         database_url, connect_args=connect_args, echo=False
     )
     if database_engine.dialect.name == "sqlite":
-        event.listen(database_engine, "connect", _enable_sqlite_foreign_keys)
+        is_memory = database_url in ("sqlite://", "sqlite:///:memory:") or ":memory:" in database_url
+        event.listen(
+            database_engine,
+            "connect",
+            lambda conn, rec: _configure_sqlite_connection(conn, rec, enable_wal=not is_memory),
+        )
     return database_engine
 
 
-def _enable_sqlite_foreign_keys(dbapi_connection, _) -> None:
+def _configure_sqlite_connection(dbapi_connection, _, *, enable_wal: bool = True) -> None:
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=5000")
+    if enable_wal:
+        cursor.execute("PRAGMA journal_mode=WAL")
     cursor.close()
 
 
@@ -46,9 +53,19 @@ def init_db():
         create_action_execution_indexes,
         migrate_approval_proposal_schema,
         migrate_action_execution_schema,
+        migrate_monitor_site_archive_schema,
+        migrate_platform_settings_schema,
+        migrate_user_automation_pause_schema,
+        migrate_user_integration_schema,
+        migrate_workflow_schema,
     )
 
     migrate_action_execution_schema(engine)
     migrate_approval_proposal_schema(engine)
+    migrate_user_automation_pause_schema(engine)
+    migrate_monitor_site_archive_schema(engine)
     Base.metadata.create_all(bind=engine)
     create_action_execution_indexes(engine)
+    migrate_workflow_schema(engine)
+    migrate_user_integration_schema(engine)
+    migrate_platform_settings_schema(engine)

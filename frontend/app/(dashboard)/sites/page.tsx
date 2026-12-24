@@ -48,6 +48,8 @@ export default function SitesPage() {
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState("");
   const [triggering, setTriggering] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteError, setDeleteError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -149,9 +151,17 @@ export default function SitesPage() {
   }
 
   async function deleteSite(id: number) {
-    if (!confirm("Delete this site and all its history?")) return;
-    await api.deleteSite(id);
-    loadSites();
+    if (!confirm("Archive and stop monitoring this site? Existing snapshots and history will be preserved.")) return;
+    setDeletingId(id);
+    setDeleteError("");
+    try {
+      await api.deleteSite(id);
+      await loadSites();
+    } catch (err: unknown) {
+      setDeleteError(err instanceof Error ? err.message : "Unable to remove monitor");
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   async function trigger(id: number) {
@@ -179,6 +189,22 @@ export default function SitesPage() {
           Add site
         </Button>
       </div>
+
+      {deleteError && (
+        <div className="flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {deleteError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDeleteError("")}
+            className="text-xs underline hover:no-underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Site cards */}
       <div className="space-y-3">
@@ -278,9 +304,15 @@ export default function SitesPage() {
                       variant="ghost"
                       size="icon"
                       className="h-8 w-8 text-destructive hover:text-destructive"
+                      title="Remove monitor"
+                      disabled={deletingId === site.id}
                       onClick={() => deleteSite(site.id)}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      {deletingId === site.id ? (
+                        <span className="h-4 w-4 animate-spin border-2 border-current border-t-transparent rounded-full" />
+                      ) : (
+                        <Trash2 className="h-4 w-4" />
+                      )}
                     </Button>
                   </div>
                 </div>

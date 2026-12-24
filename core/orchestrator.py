@@ -3,6 +3,7 @@ import logging
 import uuid
 from datetime import datetime
 from typing import Optional, Any
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ from core.monitoring_runs import (
     MonitoringRunService,
     MonitoringRunTransitionError,
 )
+from core.platform_settings import is_global_automation_paused
 from db.models import (
     MonitorSite,
     MonitorSnapshot,
@@ -31,6 +33,7 @@ from db.models import (
     AuditLog,
     ApprovalRequest,
     MonitoringRunStatus,
+    User,
 )
 from config.settings import load_llm_router_config
 from src.modules import parse_instruction, scrape_url
@@ -345,6 +348,7 @@ class MonitoringOrchestrator:
                 self._notify_pending_approvals(
                     site, action_event, change_record.id, approval_ids
                 )
+                self._trigger_workflows(site, run_id, change_record, analysis)
                 return result
 
             if current_status == MonitoringRunStatus.COMPLETED.value:
@@ -507,6 +511,9 @@ class MonitoringOrchestrator:
             vision_description=change.vision_description,
             semantic_diff_summary=change.diff_summary,
             structured_changes=reasoning.get("structured_changes", []),
+            entity_price=reasoning.get("entity_price"),
+            entity_comparison=reasoning.get("entity_comparison"),
+            monitoring_intent=reasoning.get("monitoring_intent"),
         )
 
     def _evaluate_workflow_rules(self, site: MonitorSite, analysis: AnalysisEvent) -> list[dict]:
@@ -585,6 +592,9 @@ class MonitoringOrchestrator:
                 "change_metric": analysis.change_metric,
                 "metric_value": analysis.metric_value,
                 "metric_label": analysis.metric_label,
+                "entity_price": analysis.entity_price,
+                "entity_comparison": analysis.entity_comparison,
+                "monitoring_intent": analysis.monitoring_intent,
             },
         )
         self.db.add(change)
@@ -647,6 +657,118 @@ class MonitoringOrchestrator:
             self.db.flush()
             approval_ids.append(ar.id)
         return approval_ids
+
+    def _trigger_workflows(
+        self,
+        site: MonitorSite,
+        run_id: str,
+        change_record: MonitorChange,
+        analysis: AnalysisEvent,
+    ) -> None:
+        if not site.active or site.archived_at is not None:
+            return
+
+        if is_global_automation_paused(self.db):
+            return
+
+        owner = self.db.query(User).filter(User.id == site.user_id).first()
+        if owner is not None and owner.automation_paused:
+            return
+
+        from core.workflow.runner import WorkflowRunner
+        from core.workflow.schema import WorkflowDefinition as WorkflowSchema
+        from db.models import (
+            WorkflowDefinition as WorkflowDefinitionModel,
+            WorkflowRun,
+            WorkflowRunStatus,
+            WorkflowVersion,
+        )
+
+        workflows = (
+            self.db.query(WorkflowDefinitionModel)
+            .filter(
+                WorkflowDefinitionModel.site_id == site.id,
+                WorkflowDefinitionModel.user_id == site.user_id,
+                WorkflowDefinitionModel.enabled.is_(True),
+                WorkflowDefinitionModel.current_version_id.is_not(None),
+            )
+            .all()
+        )
+        for wf in workflows:
+            version = (
+                self.db.query(WorkflowVersion)
+                .filter(
+                    WorkflowVersion.id == wf.current_version_id,
+                    WorkflowVersion.workflow_id == wf.id,
+                    WorkflowVersion.is_published.is_(True),
+                )
+                .first()
+            )
+            if version is None:
+                continue
+
+            trigger_cfg = (version.definition_json or {}).get("trigger") or {}
+            if trigger_cfg.get("type") != "site_change":
+                continue
+            existing = (
+                self.db.query(WorkflowRun)
+                .filter(
+                    WorkflowRun.workflow_id == wf.id,
+                    WorkflowRun.monitoring_run_id == run_id,
+                )
+                .first()
+            )
+            if existing is not None:
+                continue
+
+            wf_run_id = f"wfr-{uuid.uuid4()}"
+            detected_iso = (
+                change_record.detected_at.isoformat()
+                if change_record.detected_at
+                else None
+            )
+            wf_run = WorkflowRun(
+                run_id=wf_run_id,
+                workflow_id=wf.id,
+                workflow_version_id=version.id,
+                user_id=site.user_id,
+                monitoring_run_id=run_id,
+                trigger_type="site_change",
+                trigger_payload={"site_id": site.id, "change_id": change_record.id},
+                status=WorkflowRunStatus.PENDING.value,
+                context_json={
+                    "run_id": wf_run_id,
+                    "trigger_type": "site_change",
+                    "site": {
+                        "id": site.id,
+                        "url": site.url or site.instruction,
+                        "instruction": site.instruction,
+                    },
+                    "change": {
+                        "id": change_record.id,
+                        "detected_at": detected_iso,
+                        "change_score": analysis.change_score,
+                        "change_type": analysis.change_type,
+                        "severity": analysis.severity,
+                        "summary": analysis.semantic_diff_summary,
+                    },
+                    "analysis": {
+                        "change_type": analysis.change_type,
+                        "severity": analysis.severity,
+                        "change_score": analysis.change_score,
+                        "has_change": analysis.has_change,
+                        "summary": analysis.semantic_diff_summary,
+                    },
+                    "change_id": change_record.id,
+                    "detected_at": detected_iso,
+                },
+            )
+            self.db.add(wf_run)
+            try:
+                self.db.commit()
+            except IntegrityError:
+                self.db.rollback()
+                continue
 
     def _notify_pending_approvals(
         self,

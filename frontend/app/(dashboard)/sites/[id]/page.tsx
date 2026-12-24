@@ -78,7 +78,7 @@ export default function SiteDetailPage() {
             {site ? (
               <>
                 <h1 className="text-base font-semibold text-foreground line-clamp-1">{site.instruction}</h1>
-                <div className="flex items-center gap-2 mt-0.5">
+                <div className="flex flex-wrap items-center gap-2 mt-0.5">
                   {site.url && (
                     <a href={site.url} target="_blank" rel="noopener noreferrer"
                       className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1">
@@ -87,6 +87,16 @@ export default function SiteDetailPage() {
                   )}
                   <Badge variant="outline" className="text-xs">{site.use_case}</Badge>
                   <span className="text-xs text-muted-foreground">threshold {site.threshold}%</span>
+                  {site.monitoring_intent && site.monitoring_intent.entity_type !== "content" && (
+                    <Badge variant="secondary" className="text-xs">
+                      {site.monitoring_intent.entity_name} ({site.monitoring_intent.metric_name}) · {site.monitoring_intent.extraction_strategy}
+                    </Badge>
+                  )}
+                  {site.monitoring_intent?.is_ambiguous && (
+                    <Badge variant="destructive" className="text-xs">
+                      Ambiguous instruction
+                    </Badge>
+                  )}
                 </div>
               </>
             ) : <Skeleton className="h-6 w-64" />}
@@ -120,14 +130,23 @@ export default function SiteDetailPage() {
                       className={`w-full text-left px-4 py-3 flex items-center justify-between hover:bg-accent/50 transition-colors ${selectedChange?.id === c.id ? "bg-accent" : ""}`}
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Badge variant={scoreVariant(c.metric_value ?? c.change_score)} className="font-mono text-xs">
                             {c.change_metric === "entity_percent" && c.metric_value != null
-                              ? `${c.metric_value.toFixed(1)}% entity change`
-                              : c.change_metric === "meaningful_change"
-                                ? "Meaningful change"
-                                : `${c.change_score.toFixed(1)}% content change`}
+                              ? c.entity_price?.percent_change != null
+                                ? `${c.entity_price.symbol} ${c.entity_price.percent_change >= 0 ? "+" : ""}${c.entity_price.percent_change.toFixed(2)}%`
+                                : `${c.metric_value.toFixed(1)}% entity change`
+                              : c.change_metric === "entity_percent_unavailable"
+                                ? `${c.entity_price?.symbol ?? "Entity"} price ${c.entity_price?.extraction_status ?? "missing"}`
+                                : c.change_metric === "meaningful_change"
+                                  ? "Meaningful change"
+                                  : `${c.change_score.toFixed(1)}% content change`}
                           </Badge>
+                          {c.entity_price && (
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {c.change_score.toFixed(1)}% page diff
+                            </Badge>
+                          )}
                           {c.action_deliveries.map((delivery, index) => (
                             <span
                               key={`${delivery.action_type}-${delivery.approval_request_id ?? index}`}
@@ -207,14 +226,23 @@ export default function SiteDetailPage() {
           <CardHeader className="pb-3">
             <CardTitle className="text-sm font-medium">
               {selectedChange ? (
-                <span className="flex items-center gap-2">
+                <span className="flex flex-wrap items-center gap-2">
                   Diff — <Badge variant={scoreVariant(selectedChange.metric_value ?? selectedChange.change_score)} className="font-mono text-xs">
                     {selectedChange.change_metric === "entity_percent" && selectedChange.metric_value != null
-                      ? `${selectedChange.metric_value.toFixed(1)}% entity change`
-                      : selectedChange.change_metric === "meaningful_change"
-                        ? "Meaningful change"
-                        : `${selectedChange.change_score.toFixed(1)}% content change`}
+                      ? selectedChange.entity_price?.percent_change != null
+                        ? `${selectedChange.entity_price.symbol} ${selectedChange.entity_price.percent_change >= 0 ? "+" : ""}${selectedChange.entity_price.percent_change.toFixed(2)}%`
+                        : `${selectedChange.metric_value.toFixed(1)}% entity change`
+                      : selectedChange.change_metric === "entity_percent_unavailable"
+                        ? `${selectedChange.entity_price?.symbol ?? "Entity"} price ${selectedChange.entity_price?.extraction_status ?? "missing"}`
+                        : selectedChange.change_metric === "meaningful_change"
+                          ? "Meaningful change"
+                          : `${selectedChange.change_score.toFixed(1)}% content change`}
                   </Badge>
+                  {selectedChange.entity_price && (
+                    <Badge variant="outline" className="font-mono text-xs">
+                      {selectedChange.change_score.toFixed(1)}% webpage change
+                    </Badge>
+                  )}
                   <span className="text-muted-foreground font-normal">{formatDistanceToNow(selectedChange.detected_at)}</span>
                 </span>
               ) : "Select a change to view diff"}
@@ -254,12 +282,139 @@ function DiffViewer({ diff }: { diff: Diff }) {
 
   const changed = rows.filter((r) => r.changed);
 
-  if (changed.length === 0 && diff.structured_changes.length === 0) {
+  if (changed.length === 0 && diff.structured_changes.length === 0 && !diff.entity_price && !diff.entity_comparison) {
     return <p className="text-sm text-muted-foreground">Content hash changed but no textual diff found.</p>;
   }
 
+  const ec = diff.entity_comparison;
+
   return (
     <div className="space-y-4">
+      {ec && ec.entity_type !== "content" ? (
+        <div className="rounded-md border border-border bg-muted/40 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium">
+              {ec.entity_name} <span className="text-xs text-muted-foreground">({ec.entity_type} · {ec.metric_name})</span>
+            </p>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline" className="font-mono text-xs">
+                {ec.extraction_status} · {Math.round((ec.confidence || 0) * 100)}% conf
+              </Badge>
+              <Badge variant="outline" className="font-mono text-xs">
+                Webpage content change: {diff.change_score.toFixed(1)}%
+              </Badge>
+            </div>
+          </div>
+          {ec.extraction_status === "success" ? (
+            ec.metric_type === "collection" ? (
+              <div className="space-y-2 text-xs">
+                <div className="flex flex-wrap gap-4">
+                  <span>Previous count: <strong className="font-mono">{String(ec.previous_value ?? "—")}</strong></span>
+                  <span>Current count: <strong className="font-mono">{String(ec.current_value ?? "—")}</strong></span>
+                  <span className="text-emerald-500">+{ec.added_items?.length ?? 0} new</span>
+                  <span className="text-red-400">-{ec.removed_items?.length ?? 0} removed</span>
+                </div>
+                {ec.added_items && ec.added_items.length > 0 && (
+                  <div className="rounded bg-background/60 p-2">
+                    <p className="font-medium text-emerald-500 mb-1">New items</p>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {ec.added_items.slice(0, 8).map((item) => (
+                        <li key={item.id}>{item.title}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3 text-sm md:grid-cols-5">
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Previous</p>
+                  <p className="font-mono">{ec.previous_value != null ? `${ec.currency === "USD" ? "$" : ""}${ec.previous_value}${ec.unit && ec.currency !== "USD" ? ` ${ec.unit}` : ""}` : "—"}</p>
+                </div>
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Current</p>
+                  <p className="font-mono">{ec.current_value != null ? `${ec.currency === "USD" ? "$" : ""}${ec.current_value}${ec.unit && ec.currency !== "USD" ? ` ${ec.unit}` : ""}` : "—"}</p>
+                </div>
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Absolute</p>
+                  <p className="font-mono">{ec.absolute_change != null ? `${ec.absolute_change >= 0 ? "+" : ""}${ec.absolute_change}` : "—"}</p>
+                </div>
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Change %</p>
+                  <p className={`font-mono ${
+                    ec.direction === "increase" ? "text-emerald-500" : ec.direction === "decrease" ? "text-red-400" : "text-muted-foreground"
+                  }`}>
+                    {ec.percent_change != null ? `${ec.percent_change >= 0 ? "+" : ""}${ec.percent_change.toFixed(2)}%` : "—"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Direction</p>
+                  <p className="capitalize">{ec.direction ?? "—"}</p>
+                </div>
+              </div>
+            )
+          ) : (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <span className="font-medium capitalize">{ec.extraction_status.replaceAll("_", " ")}: </span>
+              {ec.failure_reason || "Entity metric could not be extracted from this snapshot."}
+            </div>
+          )}
+        </div>
+      ) : diff.entity_price ? (
+        <div className="rounded-md border border-border bg-muted/40 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium">
+              {diff.entity_price.entity} ({diff.entity_price.symbol}/{diff.entity_price.quote_currency}) Price Tracking
+            </p>
+            <Badge variant="outline" className="font-mono text-xs">
+              Webpage content change: {diff.change_score.toFixed(1)}%
+            </Badge>
+          </div>
+          {diff.entity_price.extraction_status === "extracted" ? (
+            <div className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Previous Price</p>
+                <p className="font-mono">
+                  {diff.entity_price.previous_price != null
+                    ? `$${diff.entity_price.previous_price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Current Price</p>
+                <p className="font-mono">
+                  {diff.entity_price.current_price != null
+                    ? `$${diff.entity_price.current_price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Price Change %</p>
+                <p className={`font-mono ${
+                  diff.entity_price.direction === "increase"
+                    ? "text-emerald-500"
+                    : diff.entity_price.direction === "decrease"
+                      ? "text-red-400"
+                      : "text-muted-foreground"
+                }`}>
+                  {diff.entity_price.percent_change != null
+                    ? `${diff.entity_price.percent_change >= 0 ? "+" : ""}${diff.entity_price.percent_change.toFixed(2)}%`
+                    : "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Direction</p>
+                <p className="capitalize">{diff.entity_price.direction ?? "—"}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <span className="font-medium capitalize">{diff.entity_price.extraction_status.replaceAll("_", " ")}: </span>
+              {diff.entity_price.failure_reason || "Bitcoin price could not be extracted from this snapshot."}
+            </div>
+          )}
+        </div>
+      ) : null}
       {diff.structured_changes.length > 0 ? (
         <div className="space-y-3">
           <div className="rounded-md bg-muted p-3">

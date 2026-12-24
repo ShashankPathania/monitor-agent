@@ -8,6 +8,24 @@ import type {
   AdminUser,
   AdminSite,
   CurrentUser,
+  ApprovalActionResult,
+  ApprovalRequest,
+  SiteIntegrations,
+  SiteIntegrationsUpdate,
+  UserIntegration,
+  ApiKeyIntegrationCreate,
+  OAuthStartResponse,
+  IntegrationTestResponse,
+  IntegrationResourceList,
+  AutomationOverview,
+  AdminAutomationStatus,
+  GlobalPauseResponse,
+  Workflow,
+  WorkflowDefinitionJson,
+  WorkflowRun,
+  WorkflowTemplate,
+  WorkflowVariableCatalog,
+  WorkflowVersion,
 } from "./types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
@@ -124,6 +142,264 @@ export const api = {
 
   deleteAdminSite(id: number) {
     return request<void>(`/api/admin/sites/${id}`, { method: "DELETE" });
+  },
+
+  listWorkflows() {
+    return request<Workflow[]>("/api/workflows");
+  },
+
+  createWorkflow(body: {
+    name: string;
+    description?: string;
+    site_id?: number | null;
+    enabled?: boolean;
+    definition?: WorkflowDefinitionJson;
+  }) {
+    return request<Workflow>("/api/workflows", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  getWorkflow(id: number) {
+    return request<Workflow>(`/api/workflows/${id}`);
+  },
+
+  updateWorkflow(
+    id: number,
+    changes: Partial<{
+      name: string;
+      description: string;
+      site_id: number | null;
+      enabled: boolean;
+    }>,
+  ) {
+    return request<Workflow>(`/api/workflows/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(changes),
+    });
+  },
+
+  deleteWorkflow(id: number) {
+    return request<void>(`/api/workflows/${id}`, { method: "DELETE" });
+  },
+
+  listWorkflowVersions(workflowId: number) {
+    return request<WorkflowVersion[]>(`/api/workflows/${workflowId}/versions`);
+  },
+
+  createWorkflowVersion(workflowId: number, definition: WorkflowDefinitionJson) {
+    return request<WorkflowVersion>(`/api/workflows/${workflowId}/versions`, {
+      method: "POST",
+      body: JSON.stringify({ definition }),
+    });
+  },
+
+  publishWorkflowVersion(workflowId: number, versionId: number) {
+    return request<WorkflowVersion>(
+      `/api/workflows/${workflowId}/versions/${versionId}/publish`,
+      { method: "POST" },
+    );
+  },
+
+  runWorkflow(
+    workflowId: number,
+    initialContext: Record<string, unknown> = {},
+    idempotencyKey?: string,
+  ) {
+    return request<WorkflowRun>(`/api/workflows/${workflowId}/run`, {
+      method: "POST",
+      body: JSON.stringify({
+        initial_context: initialContext,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      }),
+    });
+  },
+
+  listWorkflowRuns(workflowId: number) {
+    return request<WorkflowRun[]>(`/api/workflows/${workflowId}/runs`);
+  },
+
+  getWorkflowRun(runId: string) {
+    return request<WorkflowRun>(`/api/workflows/runs/${encodeURIComponent(runId)}`);
+  },
+
+  listApprovals(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return request<ApprovalRequest[]>(`/api/approvals${qs}`);
+  },
+
+  approveApproval(id: number) {
+    return request<ApprovalActionResult>(`/api/approvals/${id}/approve`, {
+      method: "POST",
+    });
+  },
+
+  rejectApproval(id: number) {
+    return request<ApprovalRequest>(`/api/approvals/${id}/reject`, {
+      method: "POST",
+    });
+  },
+
+  getSiteIntegrations(siteId: number) {
+    return request<SiteIntegrations>(`/api/integrations/sites/${siteId}`);
+  },
+
+  updateSiteIntegrations(siteId: number, body: SiteIntegrationsUpdate) {
+    return request<SiteIntegrations>(`/api/integrations/sites/${siteId}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  },
+
+  listUserIntegrations() {
+    return request<UserIntegration[]>("/api/user-integrations");
+  },
+
+  deleteUserIntegration(integrationId: number) {
+    return request<void>(`/api/user-integrations/${integrationId}`, {
+      method: "DELETE",
+    });
+  },
+
+  createApiKeyIntegration(body: ApiKeyIntegrationCreate) {
+    return request<UserIntegration>("/api/user-integrations/api-key", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  testUserIntegration(integrationId: number) {
+    return request<IntegrationTestResponse>(
+      `/api/user-integrations/${integrationId}/test`,
+      { method: "POST" },
+    );
+  },
+
+  startGoogleSheetsOAuth(body?: {
+    redirect_after?: string;
+    include_drive_discovery?: boolean;
+  }) {
+    return request<OAuthStartResponse>(
+      "/api/user-integrations/google_sheets/oauth/start",
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      },
+    );
+  },
+
+  startGmailOAuth(body?: { redirect_after?: string }) {
+    return request<OAuthStartResponse>(
+      "/api/user-integrations/gmail/oauth/start",
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      },
+    );
+  },
+
+  listIntegrationResources<T = Record<string, unknown>>(
+    integrationId: number,
+    params: {
+      resource_type:
+        | "spreadsheets"
+        | "worksheets"
+        | "channels"
+        | "databases"
+        | "pages"
+        | "repositories"
+        | "issues";
+      parent_id?: string;
+      query?: string;
+      page_token?: string;
+      page_size?: number;
+    },
+  ) {
+    const search = new URLSearchParams();
+    search.set("resource_type", params.resource_type);
+    if (params.parent_id) search.set("parent_id", params.parent_id);
+    if (params.query) search.set("query", params.query);
+    if (params.page_token) search.set("page_token", params.page_token);
+    if (params.page_size) search.set("page_size", String(params.page_size));
+    return request<IntegrationResourceList<T>>(
+      `/api/user-integrations/${integrationId}/resources?${search.toString()}`,
+    );
+  },
+
+  getAutomationOverview(runsLimit = 25) {
+    return request<AutomationOverview>(
+      `/api/automation/overview?runs_limit=${encodeURIComponent(String(runsLimit))}`,
+    );
+  },
+
+  pauseAllAutomations() {
+    return request<GlobalPauseResponse>("/api/automation/pause-all", {
+      method: "POST",
+    });
+  },
+
+  resumeAllAutomations() {
+    return request<GlobalPauseResponse>("/api/automation/resume-all", {
+      method: "POST",
+    });
+  },
+
+  cancelWorkflowRun(runId: string, reason?: string) {
+    return request<WorkflowRun>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  },
+
+  getPlatformAutomationStatus() {
+    return request<AdminAutomationStatus>("/api/admin/automation/status");
+  },
+
+  pausePlatformAutomations() {
+    return request<AdminAutomationStatus>("/api/admin/automation/pause-all", {
+      method: "POST",
+    });
+  },
+
+  resumePlatformAutomations() {
+    return request<AdminAutomationStatus>("/api/admin/automation/resume-all", {
+      method: "POST",
+    });
+  },
+
+  listWorkflowTemplates() {
+    return request<WorkflowTemplate[]>("/api/workflows/templates");
+  },
+
+  getWorkflowVariables(
+    workflowId: number,
+    body?: {
+      definition?: WorkflowDefinitionJson;
+      target_node_id?: string | null;
+      site_id?: number | null;
+      expressions?: string[];
+    },
+  ) {
+    return request<WorkflowVariableCatalog>(`/api/workflows/${workflowId}/variables`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    });
+  },
+
+  getDraftWorkflowVariables(body?: {
+    definition?: WorkflowDefinitionJson;
+    target_node_id?: string | null;
+    site_id?: number | null;
+    expressions?: string[];
+  }) {
+    return request<WorkflowVariableCatalog>("/api/workflows/draft/variables", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    });
   },
 };
 

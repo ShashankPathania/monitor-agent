@@ -1,420 +1,76 @@
-# Scheduling Documentation - Monitor Agent
+# Scheduling & Background Workers Architecture — Monitor Agent
 
-This guide explains how to automate Monitor Agent using **APScheduler** (Python) and **n8n** (visual workflow).
-
----
-
-## Option 1: APScheduler (Recommended for Production)
-
-### Overview
-
-APScheduler is a Python library that runs scheduled jobs based on cron expressions. It's lightweight, integrated with your Python code, and reliable.
-
-### Features
-
-- Cron-based scheduling
-- Reads configuration from `sites.yaml`
-- Logs all executions
-- Automatic error recovery
-- No external dependencies
-
-### Installation
-
-Already included in `requirements.txt`:
-
-```bash
-pip install apscheduler
-```
-
-### Usage
-
-#### 1. Start the scheduler
-
-```bash
-# Activate virtual environment
-source venv/bin/activate
-
-# Run scheduler (blocking)
-python3 scheduler.py
-```
-
-Output:
-```
-============================================================
-Monitor Agent Scheduler Starting
-============================================================
-Loading 1 site(s) from configuration...
-Scheduled: 'surveille les prix sur la page homme de Zalando' with {'hour': 10, 'minute': 0}
-
-Total jobs scheduled: 1
-
-Scheduler running... Press Ctrl+C to stop.
-============================================================
-
-Scheduler started
-```
-
-#### 2. Configure schedules in sites.yaml
-
-```yaml
-sites:
-  - instruction: "monitor Zalando prices"
-    schedule: "daily 10:00"    # Every day at 10:00 AM
-    active: true
-
-  - instruction: "track blog posts"
-    schedule: "twice-daily"    # 9:00 AM and 6:00 PM
-    active: true
-
-  - instruction: "check features"
-    schedule: "hourly"          # Every hour
-    active: false
-```
-
-#### 3. Supported schedule formats
-
-| Format | Description | Example |
-|--------|-------------|---------|
-| `daily HH:MM` | Once per day at specific time | `daily 10:00` |
-| `twice-daily` | Twice a day (9am & 6pm) | `twice-daily` |
-| `hourly` | Every hour | `hourly` |
-| `every X hours` | Every X hours | `every 6 hours` |
-| `monday HH:MM` | Specific day of week | `monday 14:30` |
-
-#### 4. Run as background service (production)
-
-**Option A: nohup (simple)**
-```bash
-nohup python3 scheduler.py > scheduler.log 2>&1 &
-```
-
-**Option B: systemd (Linux)**
-
-Create `/etc/systemd/system/monitor-agent.service`:
-```ini
-[Unit]
-Description=Monitor Agent Scheduler
-After=network.target
-
-[Service]
-Type=simple
-User=your_username
-WorkingDirectory=/path/to/monitor_agent
-Environment=PATH=/path/to/monitor_agent/venv/bin
-ExecStart=/path/to/monitor_agent/venv/bin/python3 scheduler.py
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Then:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable monitor-agent
-sudo systemctl start monitor-agent
-sudo systemctl status monitor-agent
-```
-
-**Option C: launchd (macOS)**
-
-Create `~/Library/LaunchAgents/com.monitoragent.scheduler.plist`:
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.monitoragent.scheduler</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/path/to/monitor_agent/venv/bin/python3</string>
-        <string>/path/to/monitor_agent/scheduler.py</string>
-    </array>
-    <key>WorkingDirectory</key>
-    <string>/path/to/monitor_agent</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/path/to/monitor_agent/scheduler.log</string>
-    <key>StandardErrorPath</key>
-    <string>/path/to/monitor_agent/scheduler.error.log</string>
-</dict>
-</plist>
-```
-
-Then:
-```bash
-launchctl load ~/Library/LaunchAgents/com.monitoragent.scheduler.plist
-launchctl start com.monitoragent.scheduler
-```
-
-#### 5. View logs
-
-Logs are printed to stdout. When running as a service:
-
-```bash
-# systemd (Linux)
-sudo journalctl -u monitor-agent -f
-
-# nohup
-tail -f scheduler.log
-
-# launchd (macOS)
-tail -f /path/to/monitor_agent/scheduler.log
-```
+Monitor Agent splits scheduled website checks and background workflow/retry workers across **two dedicated runtime processes** coordinated via the shared database (`DATABASE_URL`, SQLite by default or PostgreSQL in production).
 
 ---
 
-## Option 2: n8n (Visual Workflow Interface)
+## 1. Active Scheduler & Worker Processes
 
-### Overview
-
-n8n is an open-source workflow automation tool with a visual interface. It's perfect for:
-- Visualizing your automation workflows
-- Adding additional integrations (Slack, Discord, webhooks)
-- Monitoring execution history with a UI
-- Complex workflows with multiple steps
-
-### Installation
-
-#### Prerequisites
-
-- Node.js 18+ required
-
-**Install Node.js (if not installed):**
-
-```bash
-# macOS
-brew install node
-
-# Ubuntu/Debian
-curl -fsSL https://deb.nodesource.com/setup_18.x | sudo -E bash -
-sudo apt-get install -y nodejs
-
-# Windows
-# Download from https://nodejs.org
-```
-
-#### Option A: Run with npx (no installation)
-
-```bash
-npx n8n
-```
-
-Then open: http://localhost:5678
-
-#### Option B: Install globally
-
-```bash
-npm install -g n8n
-n8n start
-```
-
-#### Option C: Docker (recommended for production)
-
-```bash
-docker run -it --rm \
-  --name n8n \
-  -p 5678:5678 \
-  -v ~/.n8n:/home/node/.n8n \
-  n8nio/n8n
-```
-
-### Setup n8n Workflow
-
-#### 1. Access n8n UI
-
-Open http://localhost:5678 in your browser.
-
-#### 2. Create a new workflow
-
-Click **"New Workflow"**
-
-#### 3. Add a Cron trigger
-
-1. Click the **"+"** button
-2. Search for **"Schedule Trigger"**
-3. Configure:
-   - Mode: `Cron`
-   - Cron Expression: `0 10 * * *` (daily at 10:00 AM)
-
-Common cron expressions:
-```
-0 10 * * *     # Daily at 10:00 AM
-0 9,18 * * *   # Twice daily (9 AM & 6 PM)
-0 */6 * * *    # Every 6 hours
-0 10 * * 1     # Every Monday at 10:00 AM
-```
-
-#### 4. Add Execute Command node
-
-1. Click **"+"** after the Schedule node
-2. Search for **"Execute Command"**
-3. Configure:
-   - Command: `cd /path/to/monitor_agent && source venv/bin/activate && python3 main.py`
-   - Or use absolute path: `/path/to/monitor_agent/venv/bin/python3 /path/to/monitor_agent/main.py`
-
-#### 5. (Optional) Add error notification
-
-1. Add an **"IF"** node after Execute Command
-2. Condition: Check if previous node failed
-3. Add **"Gmail"** or **"Slack"** node to send error alert
-
-#### 6. Save and activate
-
-1. Click **"Save"** (top right)
-2. Toggle **"Active"** (top right)
-3. Your workflow is now running!
-
-### Example Workflow
-
-```
-[Schedule Trigger]          [Execute Command]          [IF]
-  Every day at 10AM    →    Run main.py          →    Check exit code
-                                                        ↓
-                                                    [Gmail]
-                                                    Send error alert
-```
-
-### n8n Workflow JSON
-
-Save this as `n8n-monitor-agent.json` and import in n8n:
-
-```json
-{
-  "name": "Monitor Agent - Daily Scan",
-  "nodes": [
-    {
-      "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "0 10 * * *"
-            }
-          ]
-        }
-      },
-      "name": "Schedule Trigger",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1,
-      "position": [250, 300]
-    },
-    {
-      "parameters": {
-        "command": "cd /Users/faridgnankambary/Documents/Personal_projects/monitor_agent && source venv/bin/activate && python3 main.py"
-      },
-      "name": "Run Monitor Agent",
-      "type": "n8n-nodes-base.executeCommand",
-      "typeVersion": 1,
-      "position": [450, 300]
-    }
-  ],
-  "connections": {
-    "Schedule Trigger": {
-      "main": [
-        [
-          {
-            "node": "Run Monitor Agent",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    }
-  }
-}
-```
+| Process | Entrypoint | Responsibility | Default Worker Ownership |
+|---|---|---|---|
+| **API Server** | `python -m uvicorn api.main:app --host 0.0.0.0 --port 8000` | HTTP/SSE API + embedded `BackgroundScheduler` (15s interval) | Owns **`action_retries`**, **`workflow_waits`**, **`workflow_pending`**, and **`embedded_workers_lease_renew`** when `ENABLE_EMBEDDED_WORKERS=true` (default). Guarded by the DB-backed `scheduler_leases` (`embedded_workers`) leader lease. |
+| **DB Monitoring Scheduler** | `python src/scheduler_db.py` | Cron and interval monitoring checks for active `MonitorSite` rows | Owns **`site_<id>`** jobs, **`reload_jobs`** (30s stale-job pruning & reload), and **`check_all_sites`** (10m fallback poll). Does **not** register `action_retries` unless `ENABLE_STANDALONE_ACTION_RETRIES=true`. |
+| **Legacy YAML Scheduler** *(deprecated)* | `python src/scheduler.py` | Legacy `config/sites.yaml` + `main.MonitorAgent` runner | **Disabled by default** (`ALLOW_LEGACY_YAML_SCHEDULER=false`). Raises `RuntimeError` unless explicitly opted in. |
 
 ---
 
-## Comparison: APScheduler vs n8n
+## 2. Environment Flags Controlling Scheduler Startup
 
-| Feature | APScheduler | n8n |
-|---------|-------------|-----|
-| **Setup complexity** | Low (Python only) | Medium (needs Node.js) |
-| **Interface** | CLI/Logs | Web UI |
-| **Resource usage** | Very low | Medium (web server) |
-| **Monitoring** | Logs only | Visual dashboard |
-| **Flexibility** | High (code-based) | Medium (UI-based) |
-| **Error handling** | Manual (code) | Visual (workflow) |
-| **Best for** | Production, developers | Prototyping, visualization |
-| **Dependencies** | Python packages | Node.js, browser |
+| Variable | Default | Where Checked | Effect |
+|---|---|---|---|
+| `ENABLE_EMBEDDED_WORKERS` | `"true"` | [`api/main.py`](../api/main.py) | Enables embedded `action_retries`, `workflow_waits`, and `workflow_pending` polling inside FastAPI lifespan (protected by `embedded_workers` DB lease). Set `"false"` on scaled HTTP-only API workers. |
+| `ENABLE_STANDALONE_ACTION_RETRIES` | `"false"` | [`src/scheduler_db.py`](../src/scheduler_db.py) | Enables `action_retries` inside `scheduler_db.py` **only** when running standalone without an active API embedded worker. Keep `"false"` whenever any API instance runs with `ENABLE_EMBEDDED_WORKERS=true`. |
+| `ALLOW_LEGACY_YAML_SCHEDULER` | `"false"` | [`src/scheduler.py`](../src/scheduler.py) | Must be `"true"` to launch the legacy YAML scheduler. Never enable alongside `src/scheduler_db.py`. |
+| `DATABASE_URL` | `sqlite:///./monitor.db` | [`db/base.py`](../db/base.py) | Database connection shared by API, scheduler, and pause/lease tables (`platform_settings`, `scheduler_leases`, `monitoring_run_leases`). |
 
 ---
 
-## Recommendations
+## 3. Safe Startup Configurations
 
-### For Production (simple & reliable)
+### A. Local Development (Single-Worker API + Dedicated DB Scheduler)
 
-Use **APScheduler** with systemd/launchd:
-```bash
-python3 scheduler.py
+Terminal 1 — API & embedded workflow/retry workers:
+```powershell
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-### For Development & Monitoring
-
-Use **n8n** for visual workflow editing:
-```bash
-npx n8n
+Terminal 2 — DB monitoring scheduler (for scheduled site checks):
+```powershell
+python src/scheduler_db.py
 ```
 
-### Combined Approach (recommended)
+*(Note: Manual `POST /api/monitor/sites` baseline runs and `POST /api/monitor/sites/{id}/trigger` work with only Terminal 1 running, as do manual workflows, retries, and wait-node resumptions.)*
 
-- **APScheduler** as primary scheduler (production)
-- **n8n** for additional workflows (Slack notifications, webhooks, etc.)
+### B. Multi-Worker / Scaled API Deployment (Production)
+
+Do **not** run multiple embedded worker loops across scaled API workers (`--workers > 1`):
+1. Run **one** single-worker API leader (or dedicated single-worker API container) with `ENABLE_EMBEDDED_WORKERS=true`.
+2. Run scaled HTTP API workers/replicas with **`ENABLE_EMBEDDED_WORKERS=false`**:
+   ```bash
+   ENABLE_EMBEDDED_WORKERS=false python -m uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 4
+   ```
+3. Run **one** `python src/scheduler_db.py` instance with `ENABLE_STANDALONE_ACTION_RETRIES=false`.
+4. Use PostgreSQL (`DATABASE_URL=postgresql://...`) rather than SQLite when running multiple containers/processes in production.
+
+In Docker Compose ([`docker-compose.yml`](../docker-compose.yml)):
+- Default single-worker stack: `docker compose up -d` starts `api` (`ENABLE_EMBEDDED_WORKERS=true`), `scheduler` (`python src/scheduler_db.py`, `ENABLE_STANDALONE_ACTION_RETRIES=false`), `mcp`, and `frontend`.
+- Multi-worker HTTP profile: `docker compose --profile multiworker up -d` additionally starts `api-scaled` (`--workers 4`, `ENABLE_EMBEDDED_WORKERS=false`).
+
+Even if `--workers N` is started accidentally with `ENABLE_EMBEDDED_WORKERS=true`, [`api/main.py`](../api/main.py) acquires the `scheduler_leases` row (`lease_name="embedded_workers"`) in [`core/scheduler_lease.py`](../core/scheduler_lease.py) so at most one process starts the embedded `BackgroundScheduler` while other workers log a warning and skip scheduler startup.
 
 ---
 
-## Troubleshooting
+## 4. Combinations That Must NOT Be Started Simultaneously
 
-### APScheduler issues
-
-**Problem: Jobs not running**
-```bash
-# Check logs
-python3 scheduler.py
-
-# Verify sites.yaml has active: true
-cat config/sites.yaml
-```
-
-**Problem: ImportError**
-```bash
-pip install apscheduler
-```
-
-### n8n issues
-
-**Problem: Port 5678 already in use**
-```bash
-# Use different port
-export N8N_PORT=5679
-n8n start
-```
-
-**Problem: Workflow not triggering**
-- Verify workflow is **Active** (toggle in top right)
-- Check cron expression is valid
-- Check n8n logs in terminal
-
-**Problem: Execute Command fails**
-- Use absolute paths (not `~/` or `./`)
-- Test command in terminal first
-- Check file permissions
+- **Do NOT** run `src/scheduler.py` (`ALLOW_LEGACY_YAML_SCHEDULER=true`) alongside `src/scheduler_db.py` — both schedule site checks and will trigger duplicate scrapes/notifications.
+- **Do NOT** run multiple replicas of `src/scheduler_db.py` — each process maintains an in-memory `BlockingScheduler` for `MonitorSite` cron ticks.
+- **Do NOT** enable `ENABLE_STANDALONE_ACTION_RETRIES=true` on `src/scheduler_db.py` while an API process runs with `ENABLE_EMBEDDED_WORKERS=true` — it causes redundant retry polling against `action_executions`.
+- **Do NOT** run multiple Uvicorn workers (`--workers > 1`) on SQLite under heavy concurrent writes; disable embedded workers (`ENABLE_EMBEDDED_WORKERS=false`) on scaled HTTP workers and use PostgreSQL for multi-instance production scaling.
 
 ---
 
-## Next Steps
+## 5. Pause & Lifecycle Semantics Across Processes
 
-1. Test APScheduler locally
-2. (Optional) Install n8n and create workflow
-3. Choose one for production deployment
-4. Set up monitoring/alerts
-5. Document your cron schedules
-
-For advanced automation, see the main README.md.
+- **Platform-Wide Kill Switch (`PlatformSettings.global_automation_paused`)**: Controlled only by admins (`/api/admin/automation/{pause-all,resume-all}` or `/admin/automations` UI). Stored in the database and read on every worker tick/node boundary across `api`, `scheduler_db`, and `MonitoringOrchestrator`. Does not modify individual `MonitorSite.active` or `WorkflowDefinition.enabled` flags.
+- **User-Level Global Pause (`User.automation_paused`)**: Scoped per user account (`/api/automation/{pause-all,resume-all}` or `/automations` UI).
+- **Manual Runs**: `POST /api/workflows/{id}/run`, `POST /api/monitor/sites`, and `POST /api/monitor/sites/{id}/trigger` remain executable during automatic pause so operators can test workflows/sites manually (automatic `site_change` triggers from manual scrapes still respect pause controls).

@@ -1,8 +1,8 @@
 services:
   # -----------------------------------------------------------------------
-  # FastAPI backend
+  # FastAPI backend (single worker hosts embedded workflow/retry scheduler)
   # -----------------------------------------------------------------------
-  api:
+  backend:
     env_file:
       - ./config/.env
     build:
@@ -11,70 +11,169 @@ services:
     ports:
       - "8000:8000"
     environment:
-      DATABASE_URL: sqlite:////data/monitor.db
-      ENV: production
+      DATABASE_URL: "sqlite:////data/monitor.db"
+      ENABLE_EMBEDDED_WORKERS: "${ENABLE_EMBEDDED_WORKERS:-true}"
+      LOCAL_DEV_MONITOR_ORIGINS: "${LOCAL_DEV_MONITOR_ORIGINS:-http://localhost:9000,http://test-site:9000}"
     volumes:
       - db_data:/data
-      - ./config:/app/config:ro          # sites.yaml, .env
-      - ./credentials.json:/app/credentials.json:ro
+      - ./config:/app/config:ro
+    networks:
+      - monitor_net
+    stop_grace_period: 15s
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 30s
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
       timeout: 5s
-      retries: 3
+      retries: 5
+      start_period: 15s
 
   # -----------------------------------------------------------------------
-  # DB-backed scheduler (runs monitoring cycles on cron schedules)
+  # DB-backed monitoring scheduler (runs src/scheduler_db.py; legacy YAML off)
   # -----------------------------------------------------------------------
-  scheduler:
+  monitoring-scheduler:
+    env_file:
+      - ./config/.env
     build:
       context: .
       dockerfile: Dockerfile
     command: ["python", "src/scheduler_db.py"]
-    env_file:
-      - ./config/.env
     environment:
-      DATABASE_URL: sqlite:////data/monitor.db
+      DATABASE_URL: "sqlite:////data/monitor.db"
+      ENABLE_STANDALONE_ACTION_RETRIES: "false"
+      ALLOW_LEGACY_YAML_SCHEDULER: "false"
+      LOCAL_DEV_MONITOR_ORIGINS: "${LOCAL_DEV_MONITOR_ORIGINS:-http://localhost:9000,http://test-site:9000}"
     volumes:
       - db_data:/data
       - ./config:/app/config:ro
-      - ./credentials.json:/app/credentials.json:ro
+    networks:
+      - monitor_net
     depends_on:
-      api:
+      backend:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from sqlalchemy import text; from db.base import engine; engine.connect().execute(text('SELECT 1'))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   # -----------------------------------------------------------------------
-  # MCP Server (Model Context Protocol) - exposes action handlers to AI agents
-  # -----------------------------------------------------------------------
-  mcp:
-    env_file:
-      - ./config/.env
-    build:
-      context: .
-      dockerfile: Dockerfile
-    command: python -m uvicorn mcp.main:app --host 0.0.0.0 --port 8001
-    ports:
-      - "8001:8001"
-    depends_on:
-      - api
-    restart: unless-stopped
-
-  # -----------------------------------------------------------------------
-  # Next.js frontend
+  # Next.js frontend (browser calls backend via NEXT_PUBLIC_API_URL)
   # -----------------------------------------------------------------------
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-http://localhost:8000}"
     ports:
       - "3000:3000"
+    networks:
+      - monitor_net
     depends_on:
-      - api
+      backend:
+        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # -----------------------------------------------------------------------
+  # Optional multi-worker scaled API instance (embedded workers disabled)
+  # Start with: docker compose --profile multiworker up -d
+  # -----------------------------------------------------------------------
+  api-scaled:
+    profiles: ["multiworker"]
+    env_file:
+      - ./config/.env
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+    ports:
+      - "8002:8000"
+    environment:
+      DATABASE_URL: "${DATABASE_URL:-sqlite:////data/monitor.db}"
+      ENABLE_EMBEDDED_WORKERS: "false"
+    volumes:
+      - db_data:/data
+      - ./config:/app/config:ro
+    networks:
+      - monitor_net
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # -----------------------------------------------------------------------
+  # Optional MCP Server (start with: docker compose --profile mcp up -d)
+  # -----------------------------------------------------------------------
+  mcp:
+    profiles: ["mcp"]
+    env_file:
+      - ./config/.env
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "uvicorn", "mcp.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    networks:
+      - monitor_net
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # -----------------------------------------------------------------------
+  # Optional local test HTML server (start with: docker compose --profile devtest up -d)
+  # Serves monitor-test.html on port 9000 for manual inspection.
+  # -----------------------------------------------------------------------
+  test-site:
+    profiles: ["devtest"]
+    image: python:3.11-slim
+    command: ["python", "-m", "http.server", "9000", "--directory", "/srv"]
+    ports:
+      - "9000:9000"
+    volumes:
+      - ./monitor-test.html:/srv/monitor-test.html:ro
+      - ./demo-product.html:/srv/demo-product.html:ro
+    networks:
+      - monitor_net
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/monitor-test.html', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  monitor_net:
+    driver: bridge
 
 volumes:
   db_data:

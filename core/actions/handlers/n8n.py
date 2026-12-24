@@ -1,12 +1,19 @@
 import logging
+from typing import Any, Optional
 
-from core.actions.base import ActionHandler, ActionContext, ProposedAction, ActionResult
+from core.actions.base import ActionContext, ActionHandler, ActionResult, ProposedAction
 from core.actions.retry_policy import (
     classify_http_status,
     classify_outbound_error,
     retry_after_seconds,
 )
+from core.integrations.credential_resolver import (
+    CredentialResolver,
+    IntegrationInactiveError,
+    IntegrationNotFoundError,
+)
 from core.security.outbound import OutboundRequestError, safe_request
+from db.models import UserIntegration
 
 logger = logging.getLogger(__name__)
 
@@ -53,25 +60,102 @@ class N8NActionHandler(ActionHandler):
             return "low"
         return getattr(context.change, "severity", "low") or "low"
 
-    def execute(self, proposed: ProposedAction) -> ActionResult:
-        try:
-            payload = proposed.payload
-            body = {
-                "event": "monitor_change",
-                "site_id": payload.get("site_id"),
-                "title": payload.get("title"),
-                "summary": payload.get("summary"),
-                "change_score": float(payload.get("change_score", 0.0) or 0.0),
-                "severity": payload.get("severity", "low"),
-            }
-            url = payload.get("url", "")
+    def _resolve_user_n8n(
+        self, payload: dict[str, Any], context: Optional[dict]
+    ) -> tuple[str, dict[str, str], Optional[ActionResult]]:
+        integration_id = payload.get("integration_id")
+        if integration_id is None:
+            url = str(payload.get("url") or "").strip()
             if not url:
-                return ActionResult(
+                return "", {}, ActionResult(
                     success=False,
                     type=self.name,
                     message="n8n webhook url not configured",
                 )
-            response = safe_request("POST", url, json=body, timeout=(3, 10))
+            return url, {}, None
+
+        ctx = context or {}
+        db = ctx.get("db")
+        authorized_user_id = ctx.get("authorized_user_id")
+        if db is None or authorized_user_id is None:
+            return "", {}, ActionResult(
+                success=False,
+                type=self.name,
+                message="Missing trusted execution context (db or authorized_user_id)",
+            )
+        if not isinstance(integration_id, int) or integration_id <= 0:
+            return "", {}, ActionResult(
+                success=False, type=self.name, message="Valid integration_id is required"
+            )
+
+        integration = (
+            db.query(UserIntegration)
+            .filter(
+                UserIntegration.id == integration_id,
+                UserIntegration.user_id == authorized_user_id,
+            )
+            .first()
+        )
+        if integration is None:
+            return "", {}, ActionResult(
+                success=False, type=self.name, message="n8n integration not found"
+            )
+        if integration.provider != "n8n":
+            return "", {}, ActionResult(
+                success=False,
+                type=self.name,
+                message="Integration provider mismatch for n8n",
+            )
+
+        try:
+            creds = CredentialResolver.resolve_for_user(
+                db, integration_id, authorized_user_id
+            )
+        except (IntegrationNotFoundError, IntegrationInactiveError) as exc:
+            return "", {}, ActionResult(success=False, type=self.name, message=str(exc))
+
+        meta = integration.metadata_json or {}
+        url = str(payload.get("url") or meta.get("endpoint_url") or "").strip()
+        if not url:
+            return "", {}, ActionResult(
+                success=False,
+                type=self.name,
+                message="n8n webhook url not configured on integration",
+            )
+        headers: dict[str, str] = {}
+        api_key = str(creds.get("api_key") or "").strip()
+        if api_key:
+            headers["X-N8N-API-KEY"] = api_key
+        return url, headers, None
+
+    def execute(
+        self, proposed: ProposedAction, context: Optional[dict] = None
+    ) -> ActionResult:
+        try:
+            payload = proposed.payload or {}
+            url, headers, err = self._resolve_user_n8n(payload, context)
+            if err is not None:
+                return err
+
+            custom_body = payload.get("body")
+            if isinstance(custom_body, dict):
+                body = custom_body
+            else:
+                body = {
+                    "event": payload.get("event", "monitor_change"),
+                    "site_id": payload.get("site_id"),
+                    "title": payload.get("title"),
+                    "summary": payload.get("summary"),
+                    "change_score": float(payload.get("change_score", 0.0) or 0.0),
+                    "severity": payload.get("severity", "low"),
+                }
+
+            if proposed.idempotency_key:
+                headers["Idempotency-Key"] = proposed.idempotency_key
+
+            response = safe_request(
+                "POST", url, headers=headers or None, json=body, timeout=(3, 10)
+            )
             if response.status_code >= 400:
                 retryable, outcome_unknown, category = classify_http_status(
                     response.status_code
@@ -92,6 +176,7 @@ class N8NActionHandler(ActionHandler):
                 success=True,
                 type=self.name,
                 message="n8n webhook called",
+                output={"status_code": response.status_code},
             )
         except OutboundRequestError as exc:
             logger.warning("n8n destination rejected (%s)", exc.code)

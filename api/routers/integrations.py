@@ -81,6 +81,7 @@ def _get_site_or_404(site_id: int, user_id: int, db: Session) -> MonitorSite:
     site = db.query(MonitorSite).filter(
         MonitorSite.id == site_id,
         MonitorSite.user_id == user_id,
+        MonitorSite.archived_at.is_(None),
     ).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")

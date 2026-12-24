@@ -5,9 +5,11 @@ Runs monitoring tasks based on cron schedules defined in sites.yaml
 """
 
 import logging
+import os
 from datetime import datetime
 import sys
 from pathlib import Path
+from typing import Optional
 
 # Add project root to path
 project_root = Path(__file__).parent.parent
@@ -167,10 +169,20 @@ def setup_scheduler():
     return scheduler
 
 
-def main():
+def main(allow_legacy: Optional[bool] = None):
     """
-    Main entry point for the scheduler.
+    Main entry point for the legacy YAML scheduler.
+    Requires ALLOW_LEGACY_YAML_SCHEDULER=true (or allow_legacy=True) so it cannot
+    accidentally run alongside the DB scheduler (src/scheduler_db.py).
     """
+    if allow_legacy is None:
+        allow_legacy = os.getenv("ALLOW_LEGACY_YAML_SCHEDULER", "false").lower() == "true"
+    if not allow_legacy:
+        raise RuntimeError(
+            "Legacy YAML scheduler (src/scheduler.py) is disabled by default. "
+            "Use src/scheduler_db.py, or set ALLOW_LEGACY_YAML_SCHEDULER=true explicitly."
+        )
+
     logger.info("=" * 60)
     logger.info("Monitor Agent Scheduler Starting")
     logger.info("=" * 60)

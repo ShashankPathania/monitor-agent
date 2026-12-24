@@ -48,6 +48,9 @@ class AnalysisEvent(AgentEvent):
     semantic_diff_summary: Optional[str] = None
     correlated_entities: list[CorrelatedEntity] = Field(default_factory=list)
     structured_changes: list[dict[str, Any]] = Field(default_factory=list)
+    entity_price: Optional[dict[str, Any]] = None
+    entity_comparison: Optional[dict[str, Any]] = None
+    monitoring_intent: Optional[dict[str, Any]] = None
 
 
 class ReportEvent(AgentEvent):

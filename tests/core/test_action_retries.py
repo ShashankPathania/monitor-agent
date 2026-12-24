@@ -767,3 +767,240 @@ def test_existing_approval_table_adds_proposal_snapshot_columns():
     assert {"proposal_snapshot", "proposal_signature"}.issubset(columns)
     assert legacy_record == (1, "legacy-run", "pending")
     engine.dispose()
+
+
+def test_retry_worker_stops_mid_batch_on_global_pause_and_defers_remaining(db, monkeypatch):
+    from datetime import datetime, timedelta
+    from core.platform_settings import set_global_automation_paused
+    from db.models import User, MonitorSite, MonitorChange, MonitoringRun, MonitoringRunStatus
+
+    user = User(email="batch-pause@example.com", hashed_password="x")
+    db.add(user)
+    db.commit()
+    site = MonitorSite(user_id=user.id, instruction="monitor", actions_enabled=["retry_stub"])
+    db.add(site)
+    db.commit()
+    run1 = MonitoringRun(run_id="r-batch-1", site_id=site.id, status=MonitoringRunStatus.ACTIONS_PENDING.value, run_metadata={})
+    run2 = MonitoringRun(run_id="r-batch-2", site_id=site.id, status=MonitoringRunStatus.ACTIONS_PENDING.value, run_metadata={})
+    change1 = MonitorChange(site_id=site.id, change_score=1.0, diff_summary="c1")
+    change2 = MonitorChange(site_id=site.id, change_score=1.0, diff_summary="c2")
+    db.add_all([run1, run2, change1, change2])
+    db.commit()
+
+    def _seed_retry(run_id: str, change_id: int, offset_sec: int):
+        res = ActionExecutionService.execute(
+            db,
+            RetryStubHandler(always_retry=True),
+            ProposedAction(type="retry_stub", risk_score=0.1, payload={"summary": "hook"}, description="hook"),
+            run_id=run_id,
+            site_id=site.id,
+            change_id=change_id,
+        )
+        assert res.retry_scheduled is True
+        ex = db.query(ActionExecution).filter(ActionExecution.run_id == run_id).one()
+        ex.next_attempt_at = datetime.utcnow() - timedelta(seconds=offset_sec)
+        db.commit()
+        return ex
+
+    ex1 = _seed_retry("r-batch-1", change1.id, 60)
+    ex2 = _seed_retry("r-batch-2", change2.id, 30)
+
+    calls: list[str] = []
+
+    class RecordingHandler(ActionHandler):
+        name = "retry_stub"
+        risk_score = 0.1
+        supports_idempotency = False
+
+        def propose(self, context):
+            return []
+
+        def execute(self, proposed):
+            calls.append(proposed.idempotency_key)
+            # Activate platform global pause immediately after the first batch item runs
+            set_global_automation_paused(db, True)
+            return ActionResult(success=True, type="retry_stub", message="ok")
+
+    registry = ActionHandlerRegistry()
+    registry.register(RecordingHandler())
+    monkeypatch.setattr("core.actions.retry_worker.build_default_registry", lambda: registry)
+
+    processed = process_due_action_retries(db)
+    assert processed == 1
+    assert len(calls) == 1
+
+    db.refresh(ex1)
+    db.refresh(ex2)
+    assert ex1.status == ActionExecutionStatus.SUCCEEDED.value
+    assert ex2.status == ActionExecutionStatus.RETRY_SCHEDULED.value
+    assert ex2.attempt_count == 1
+
+    # Resume -> deferred retry executes and succeeds
+    set_global_automation_paused(db, False)
+    processed_after_resume = process_due_action_retries(db)
+    assert processed_after_resume == 1
+    db.refresh(ex2)
+    assert ex2.status == ActionExecutionStatus.SUCCEEDED.value
+
+
+def test_retry_worker_skips_user_paused_retries_without_cancelling_and_runs_other_users(db, monkeypatch):
+    from datetime import datetime, timedelta
+    from db.models import User, MonitorSite, MonitorChange, MonitoringRun, MonitoringRunStatus
+
+    paused_user = User(email="paused-owner@example.com", hashed_password="x", automation_paused=True)
+    active_user = User(email="active-owner@example.com", hashed_password="x", automation_paused=False)
+    db.add_all([paused_user, active_user])
+    db.commit()
+
+    site_paused = MonitorSite(user_id=paused_user.id, instruction="p", actions_enabled=["retry_stub"])
+    site_active = MonitorSite(user_id=active_user.id, instruction="a", actions_enabled=["retry_stub"])
+    db.add_all([site_paused, site_active])
+    db.commit()
+
+    run_p = MonitoringRun(run_id="rp", site_id=site_paused.id, status=MonitoringRunStatus.ACTIONS_PENDING.value, run_metadata={})
+    run_a = MonitoringRun(run_id="ra", site_id=site_active.id, status=MonitoringRunStatus.ACTIONS_PENDING.value, run_metadata={})
+    ch_p = MonitorChange(site_id=site_paused.id, change_score=1.0, diff_summary="cp")
+    ch_a = MonitorChange(site_id=site_active.id, change_score=1.0, diff_summary="ca")
+    db.add_all([run_p, run_a, ch_p, ch_a])
+    db.commit()
+
+    def _seed(run_id: str, site_id: int, change_id: int):
+        ActionExecutionService.execute(
+            db,
+            RetryStubHandler(always_retry=True),
+            ProposedAction(type="retry_stub", risk_score=0.1, payload={"summary": "hook"}, description="hook"),
+            run_id=run_id,
+            site_id=site_id,
+            change_id=change_id,
+        )
+        ex = db.query(ActionExecution).filter(ActionExecution.run_id == run_id).one()
+        ex.next_attempt_at = datetime.utcnow() - timedelta(seconds=30)
+        db.commit()
+        return ex
+
+    ex_paused = _seed("rp", site_paused.id, ch_p.id)
+    ex_active = _seed("ra", site_active.id, ch_a.id)
+
+    executed_keys: list[str] = []
+
+    class RecordingHandler(ActionHandler):
+        name = "retry_stub"
+        risk_score = 0.1
+        supports_idempotency = False
+
+        def propose(self, context):
+            return []
+
+        def execute(self, proposed):
+            executed_keys.append(proposed.idempotency_key)
+            return ActionResult(success=True, type="retry_stub", message="ok")
+
+    registry = ActionHandlerRegistry()
+    registry.register(RecordingHandler())
+    monkeypatch.setattr("core.actions.retry_worker.build_default_registry", lambda: registry)
+
+    processed = process_due_action_retries(db)
+    assert processed == 1
+    assert executed_keys == [ex_active.idempotency_key]
+
+    db.refresh(ex_paused)
+    db.refresh(ex_active)
+    assert ex_paused.status == ActionExecutionStatus.RETRY_SCHEDULED.value
+    assert ex_paused.attempt_count == 1
+    assert ex_active.status == ActionExecutionStatus.SUCCEEDED.value
+
+    # Unpause user -> deferred retry runs cleanly
+    paused_user.automation_paused = False
+    db.commit()
+    assert process_due_action_retries(db) == 1
+    db.refresh(ex_paused)
+    assert ex_paused.status == ActionExecutionStatus.SUCCEEDED.value
+
+
+def test_reconcile_expired_claims_atomic_under_concurrency_and_protects_newer_claim(tmp_path):
+    import concurrent.futures
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'reconcile_conc.sqlite'}")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    seed = Session()
+    try:
+        user = User(email="conc-reconcile@example.com", hashed_password="x")
+        seed.add(user)
+        seed.commit()
+        site = MonitorSite(user_id=user.id, instruction="c", actions_enabled=["retry_stub"])
+        seed.add(site)
+        seed.commit()
+        run = MonitoringRun(run_id="conc-run", site_id=site.id, status=MonitoringRunStatus.ACTIONS_PENDING.value, run_metadata={})
+        change = MonitorChange(site_id=site.id, change_score=1.0, diff_summary="c")
+        seed.add_all([run, change])
+        seed.commit()
+
+        ActionExecutionService.execute(
+            seed,
+            RetryStubHandler(always_retry=True),
+            ProposedAction(type="retry_stub", risk_score=0.1, payload={"summary": "s"}, description="d"),
+            run_id="conc-run",
+            site_id=site.id,
+            change_id=change.id,
+        )
+        ex = seed.query(ActionExecution).filter(ActionExecution.run_id == "conc-run").one()
+        ex.next_attempt_at = datetime.utcnow() - timedelta(seconds=60)
+        seed.commit()
+        claim = ActionExecutionService.claim_due(seed, ex.id)
+        assert claim is not None
+        claimed_exec, _, _ = claim
+        claimed_exec.claim_expires_at = datetime.utcnow() - timedelta(seconds=5)
+        seed.commit()
+        exec_id = claimed_exec.id
+    finally:
+        seed.close()
+
+    def _reconcile_worker():
+        sess = Session()
+        try:
+            return ActionExecutionService.reconcile_expired_claims(sess)
+        finally:
+            sess.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_reconcile_worker)
+        f2 = pool.submit(_reconcile_worker)
+        counts = sorted([f1.result(), f2.result()])
+
+    # Exactly one worker reconciles the expired claim
+    assert counts == [0, 1]
+
+    # Verify newer active claim cannot be overwritten
+    check = Session()
+    try:
+        reloaded = check.query(ActionExecution).filter(ActionExecution.id == exec_id).one()
+        assert reloaded.status == ActionExecutionStatus.OUTCOME_UNKNOWN.value
+        assert reloaded.claim_token is None
+
+        # Simulate another execution holding a newer valid claim
+        newer = ActionExecution(
+            idempotency_key="newer-claim-key",
+            run_id="conc-run-2",
+            site_id=reloaded.site_id,
+            action_type="retry_stub",
+            status=ActionExecutionStatus.EXECUTING.value,
+            attempt_count=2,
+            max_attempts=5,
+            retry_enabled=True,
+            retry_policy="provider_idempotent",
+            provider_idempotency_supported=True,
+            claim_token="newer-token",
+            claim_expires_at=datetime.utcnow() + timedelta(minutes=5),
+        )
+        check.add(newer)
+        check.commit()
+        assert ActionExecutionService.reconcile_expired_claims(check) == 0
+        check.refresh(newer)
+        assert newer.status == ActionExecutionStatus.EXECUTING.value
+        assert newer.claim_token == "newer-token"
+    finally:
+        check.close()
+        engine.dispose()

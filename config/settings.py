@@ -22,8 +22,9 @@ GROQ_API_KEY = os.getenv('GROQ_API_KEY', '')
 GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-20b')
 OLLAMA_ENABLED = os.getenv('OLLAMA_ENABLED', 'false').lower() == 'true'
 OLLAMA_BASE_URL = os.getenv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434/v1')
-OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'llama3.1:latest')
-OLLAMA_PREFER_SIMPLE_TASKS = os.getenv('OLLAMA_PREFER_SIMPLE_TASKS', 'true').lower() == 'true'
+OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'qwen3:4b')
+OLLAMA_PREFER_SIMPLE_TASKS = os.getenv('OLLAMA_PREFER_SIMPLE_TASKS', 'false').lower() == 'true'
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv('OLLAMA_TIMEOUT_SECONDS', '120'))
 
 # ========================================
 # FIRECRAWL API SETTINGS
@@ -80,6 +81,29 @@ SECRET_KEY = os.getenv('SECRET_KEY', '')
 ENV = os.getenv('ENV', 'development')
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
 DEFAULT_CHANGE_THRESHOLD = float(os.getenv('DEFAULT_CHANGE_THRESHOLD', '1.0'))
+
+# ========================================
+# LOCAL DEVELOPMENT MONITOR SCRAPER (OPT-IN ONLY)
+# ========================================
+# Only active when ENV == "development", ALLOW_LOCAL_DEV_MONITORING == true,
+# and exact loopback origins are explicitly configured.
+ALLOW_LOCAL_DEV_MONITORING = (
+    os.getenv("ALLOW_LOCAL_DEV_MONITORING", "false").strip().lower() == "true"
+)
+LOCAL_DEV_MONITOR_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("LOCAL_DEV_MONITOR_ORIGINS", "").split(",")
+    if origin.strip()
+]
+LOCAL_DEV_SCRAPER_CONNECT_TIMEOUT_SECONDS = float(
+    os.getenv("LOCAL_DEV_SCRAPER_CONNECT_TIMEOUT_SECONDS", "3.0")
+)
+LOCAL_DEV_SCRAPER_READ_TIMEOUT_SECONDS = float(
+    os.getenv("LOCAL_DEV_SCRAPER_READ_TIMEOUT_SECONDS", "10.0")
+)
+LOCAL_DEV_SCRAPER_MAX_RESPONSE_BYTES = int(
+    os.getenv("LOCAL_DEV_SCRAPER_MAX_RESPONSE_BYTES", str(5 * 1024 * 1024))
+)
 
 # Retry settings
 MAX_RETRIES = int(os.getenv('MAX_RETRIES', '3'))
@@ -173,7 +197,7 @@ def load_llm_router_config() -> dict:
             "base_url": OLLAMA_BASE_URL,
             "api_env": "OLLAMA_API_KEY",
             "model": OLLAMA_MODEL,
-            "timeout": 30.0,
+            "timeout": OLLAMA_TIMEOUT_SECONDS,
         }
     }
 
@@ -217,6 +241,11 @@ __all__ = [
     'ENV',
     'LOG_LEVEL',
     'DEFAULT_CHANGE_THRESHOLD',
+    'ALLOW_LOCAL_DEV_MONITORING',
+    'LOCAL_DEV_MONITOR_ORIGINS',
+    'LOCAL_DEV_SCRAPER_CONNECT_TIMEOUT_SECONDS',
+    'LOCAL_DEV_SCRAPER_READ_TIMEOUT_SECONDS',
+    'LOCAL_DEV_SCRAPER_MAX_RESPONSE_BYTES',
     'MAX_RETRIES',
     'RETRY_DELAY',
     'DEFAULT_SCHEDULE',
@@ -232,4 +261,24 @@ __all__ = [
     'validate_config',
     'LLM_ROUTER_CONFIG',
     'load_llm_router_config',
+    'GOOGLE_OAUTH_CLIENT_ID',
+    'GOOGLE_OAUTH_CLIENT_SECRET',
+    'GOOGLE_OAUTH_REDIRECT_URI',
+    'GMAIL_OAUTH_REDIRECT_URI',
+    'FRONTEND_APP_URL',
 ]
+
+# ========================================
+# USER-LEVEL GOOGLE OAUTH 2.0 SETTINGS
+# ========================================
+GOOGLE_OAUTH_CLIENT_ID = os.getenv('GOOGLE_OAUTH_CLIENT_ID', '')
+GOOGLE_OAUTH_CLIENT_SECRET = os.getenv('GOOGLE_OAUTH_CLIENT_SECRET', '')
+GOOGLE_OAUTH_REDIRECT_URI = os.getenv(
+    'GOOGLE_OAUTH_REDIRECT_URI',
+    'http://localhost:8000/api/user-integrations/google_sheets/oauth/callback',
+)
+GMAIL_OAUTH_REDIRECT_URI = os.getenv(
+    'GMAIL_OAUTH_REDIRECT_URI',
+    'http://localhost:8000/api/user-integrations/gmail/oauth/callback',
+)
+FRONTEND_APP_URL = os.getenv('FRONTEND_APP_URL', 'http://localhost:3000')

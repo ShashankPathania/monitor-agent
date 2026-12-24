@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from typing import Any, Optional
 
@@ -104,7 +105,7 @@ class LLMRouter:
         """
         cache_key = f"{config.base_url}|{config.api_env}"
         if cache_key not in self._clients:
-            api_key = os.getenv(config.api_env, "")
+            api_key = os.getenv(config.api_env, "") or ("ollama" if config.provider == "ollama" else "")
             self._clients[cache_key] = OpenAI(
                 base_url=config.base_url,
                 api_key=api_key,
@@ -148,6 +149,8 @@ class LLMRouter:
                     max_tokens=kwargs.get("max_tokens", 500),
                 )
                 content = response.choices[0].message.content or ""
+                if candidate.provider == "ollama":
+                    content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL).strip()
                 if not content:
                     raise LLMError(f"{candidate.model} returned an empty response")
                 latency_ms = (time.time() - start) * 1000

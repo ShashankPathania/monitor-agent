@@ -164,9 +164,14 @@ Copy-Item config\.env.example config\.env
 # Edit config\.env — minimum for monitoring: GROQ_API_KEY and FIRECRAWL_API_KEY.
 # SECRET_KEY must also be set before registering a user.
 
-# Start the API server (creates monitor.db automatically on first run)
+# Start the single-worker API server (creates monitor.db and owns embedded workflow/retry workers)
 python -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+> **Multi-worker / scaled API deployments:** Run additional HTTP workers/instances with
+> `ENABLE_EMBEDDED_WORKERS=false` (`uvicorn api.main:app --workers 4`) alongside **one**
+> single-worker API leader (`ENABLE_EMBEDDED_WORKERS=true`). A database-backed
+> `scheduler_leases` row (`embedded_workers`) also guards against duplicate embedded schedulers.
 
 #### 2. Next.js frontend
 
@@ -486,7 +491,7 @@ curl -X PUT http://localhost:8000/api/monitor/sites/1 \
   -d '{"schedule_cron": "0 9 * * 1-5"}'
 ```
 
-The scheduler (`src/scheduler_db.py`) reloads its job list every 10 minutes, so new sites added via the API are picked up automatically.
+`src/scheduler_db.py` reloads its DB job list every 30 seconds (plus runs a 10-minute fallback polling pass), so new sites added via the API are picked up automatically.
 
 ---
 
@@ -565,9 +570,12 @@ cleared so a stale worker cannot overwrite the reconciliation result.
 idempotently by run, site, optional detected change, and action type. It stores safe
 outcome metadata and a signed, versioned proposal snapshot for eligible retries;
 credential fields are encrypted, not stored in plaintext. `action_attempts` records
-each attempt independently. Retry workers run every 15 seconds in both the API and
-database scheduler; atomic database claims prevent them from delivering the same
-attempt concurrently. Retries use exponential backoff with jitter (30-second base,
+each attempt independently. By default, the API process (`ENABLE_EMBEDDED_WORKERS=true`)
+owns the 15-second `action_retries`, `workflow_waits`, and `workflow_pending` workers
+under a database-backed `embedded_workers` scheduler lease, while `src/scheduler_db.py`
+runs monitoring schedules with standalone retries disabled (`ENABLE_STANDALONE_ACTION_RETRIES=false`).
+Atomic database claims prevent workers from delivering the same attempt concurrently.
+Retries use exponential backoff with jitter (30-second base,
 30-minute cap), honor bounded `Retry-After` values, and stop after five attempts.
 A `retry_scheduled` action is retried only when the persisted policy permits it and
 the handler establishes a known-safe failure (currently HTTP 429 or a connection

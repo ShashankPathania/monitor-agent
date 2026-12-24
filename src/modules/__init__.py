@@ -6,8 +6,18 @@ Module principal contenant tous les composants de Monitor Agent
 from .firecrawl_scraper import (
     FirecrawlScraper,
     ScrapedContent,
-    scrape_url
+    scrape_url as _firecrawl_scrape_url,
 )
+from .local_scraper import LocalDevScraper, is_local_dev_target
+from src.utils import normalize_url
+
+
+def scrape_url(url: str) -> ScrapedContent:
+    """Route explicitly allowlisted local dev URLs to LocalDevScraper; all others to Firecrawl."""
+    normalized = normalize_url(url) if isinstance(url, str) else url
+    if isinstance(normalized, str) and is_local_dev_target(normalized):
+        return LocalDevScraper().scrape(normalized)
+    return _firecrawl_scrape_url(url)
 
 # AI Agent
 from .ai_agent import (
@@ -44,6 +54,7 @@ from .gmail_notifier import (
 __all__ = [
     # Scraper
     'FirecrawlScraper',
+    'LocalDevScraper',
     'ScrapedContent',
     'scrape_url',
     

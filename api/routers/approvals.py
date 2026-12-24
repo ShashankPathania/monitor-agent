@@ -51,8 +51,8 @@ def approve_approval(
         raise HTTPException(status_code=404, detail="approval request not found")
     try:
         result = service.approve(req, current_user)
-    except ApprovalConflict:
-        raise HTTPException(status_code=409, detail="request already resolved or expired")
+    except ApprovalConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "request already resolved or expired")
     except ApprovalNotAuthorized:
         raise HTTPException(status_code=403, detail="not authorized")
     return {

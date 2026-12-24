@@ -7,6 +7,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 from sqlalchemy import (
+    false,
+    text,
     Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, JSON
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -41,6 +43,24 @@ class ActionAttemptStatus(str, Enum):
     OUTCOME_UNKNOWN = "outcome_unknown"
 
 
+class WorkflowRunStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING = "waiting"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class WorkflowNodeRunStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING = "waiting"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
 # ---------------------------------------------------------------------------
 # Users
 # ---------------------------------------------------------------------------
@@ -53,6 +73,9 @@ class User(Base):
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(50), default="user")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    automation_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     sites: Mapped[list["MonitorSite"]] = relationship("MonitorSite", back_populates="user", cascade="all, delete-orphan")
@@ -75,6 +98,7 @@ class MonitorSite(Base):
     # use_case: ecommerce_pricing | ecommerce_stock | regulatory | press | competitor | general
     tags: Mapped[Optional[dict]] = mapped_column(JSON, default=dict)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
     screenshot_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -388,3 +412,215 @@ class ActionAttempt(Base):
     error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     provider_metadata: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+
+class WorkflowDefinition(Base):
+    __tablename__ = "workflow_definitions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    site_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("monitor_sites.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    current_version_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey(
+            "workflow_versions.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_workflow_def_current_version",
+        ),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class WorkflowVersion(Base):
+    __tablename__ = "workflow_versions"
+    __table_args__ = (
+        Index(
+            "uq_workflow_version_number",
+            "workflow_id",
+            "version_number",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    workflow_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workflow_definitions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    definition_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class WorkflowRun(Base):
+    __tablename__ = "workflow_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'waiting', 'completed', 'failed', 'cancelled')",
+            name="ck_workflow_runs_status",
+        ),
+        Index(
+            "uq_workflow_run_monitoring_event",
+            "workflow_id",
+            "monitoring_run_id",
+            unique=True,
+            sqlite_where=text("monitoring_run_id IS NOT NULL"),
+            postgresql_where=text("monitoring_run_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    workflow_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workflow_definitions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workflow_version_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workflow_versions.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    monitoring_run_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    trigger_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    trigger_payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(24), default=WorkflowRunStatus.PENDING.value, nullable=False, index=True
+    )
+    context_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    current_node_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    resume_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class WorkflowNodeRun(Base):
+    __tablename__ = "workflow_node_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'waiting', 'completed', 'failed', 'skipped')",
+            name="ck_workflow_node_runs_status",
+        ),
+        Index(
+            "uq_workflow_node_run_node",
+            "workflow_run_id",
+            "node_id",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    workflow_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workflow_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    node_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    node_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default=WorkflowNodeRunStatus.PENDING.value, nullable=False
+    )
+    input_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    output_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    action_execution_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("action_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    approval_request_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("approval_requests.id", ondelete="SET NULL"), nullable=True
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# User-Level Integrations & OAuth State
+# ---------------------------------------------------------------------------
+
+class UserIntegration(Base):
+    __tablename__ = "user_integrations"
+    __table_args__ = (
+        Index(
+            "uq_user_integrations_user_provider_ext_account",
+            "user_id",
+            "provider",
+            "external_account_id",
+            unique=True,
+            sqlite_where=text("external_account_id IS NOT NULL"),
+            postgresql_where=text("external_account_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    auth_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    external_account_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="connected", nullable=False)
+    encrypted_credentials: Mapped[str] = mapped_column(Text, nullable=False)
+    token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    scopes: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User")
+
+
+class OAuthState(Base):
+    __tablename__ = "oauth_states"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    state_token: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    redirect_after: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    user: Mapped["User"] = relationship("User")
+
+
+class PlatformSettings(Base):
+    __tablename__ = "platform_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    global_automation_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class SchedulerLease(Base):
+    __tablename__ = "scheduler_leases"
+
+    lease_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, nullable=False
+    )

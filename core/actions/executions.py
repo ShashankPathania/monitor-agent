@@ -101,10 +101,17 @@ class ActionExecutionService:
                 else "safe_failure_only"
             )
             retry_disabled_reason = None
+        import inspect
+        params = inspect.signature(handler.execute).parameters
+        if "context" in params:
+            cb = lambda: handler.execute(proposed, {"db": db, "authorized_user_id": authorized_user_id})
+        else:
+            cb = lambda: handler.execute(proposed)
+
         return cls.execute_callback(
             db,
             action_type=proposed.type,
-            callback=lambda: handler.execute(proposed),
+            callback=cb,
             run_id=run_id,
             site_id=site_id,
             change_id=change_id,
@@ -347,34 +354,67 @@ class ActionExecutionService:
             db.query(ActionExecution)
             .filter(
                 ActionExecution.status == ActionExecutionStatus.EXECUTING.value,
+                ActionExecution.claim_expires_at.is_not(None),
                 ActionExecution.claim_expires_at <= now,
             )
             .all()
         )
+        candidates = [
+            (
+                execution.id,
+                execution.claim_token,
+                execution.attempt_count,
+                execution.retry_enabled,
+                execution.retry_policy,
+                execution.provider_idempotency_supported,
+                execution.max_attempts,
+                execution.approval_request_id,
+            )
+            for execution in expired
+        ]
+        if not candidates:
+            return 0
+        db.commit()
+
         reconciled = 0
-        for execution in expired:
+        for (
+            exec_id,
+            claim_token,
+            attempt_count,
+            retry_enabled,
+            retry_policy,
+            provider_idempotency_supported,
+            max_attempts,
+            approval_request_id,
+        ) in candidates:
             can_retry = (
-                execution.retry_enabled
-                and execution.retry_policy == "provider_idempotent"
-                and execution.provider_idempotency_supported
-                and execution.attempt_count < execution.max_attempts
+                retry_enabled
+                and retry_policy == "provider_idempotent"
+                and provider_idempotency_supported
+                and attempt_count < max_attempts
             )
             status = (
                 ActionExecutionStatus.RETRY_SCHEDULED.value
                 if can_retry
                 else (
                     ActionExecutionStatus.DEAD_LETTER.value
-                    if execution.provider_idempotency_supported
-                    and execution.attempt_count >= execution.max_attempts
+                    if provider_idempotency_supported and attempt_count >= max_attempts
                     else ActionExecutionStatus.OUTCOME_UNKNOWN.value
                 )
+            )
+            claim_token_filter = (
+                ActionExecution.claim_token == claim_token
+                if claim_token is not None
+                else ActionExecution.claim_token.is_(None)
             )
             changed = db.execute(
                 update(ActionExecution)
                 .where(
-                    ActionExecution.id == execution.id,
+                    ActionExecution.id == exec_id,
                     ActionExecution.status == ActionExecutionStatus.EXECUTING.value,
-                    ActionExecution.claim_token == execution.claim_token,
+                    claim_token_filter,
+                    ActionExecution.attempt_count == attempt_count,
+                    ActionExecution.claim_expires_at.is_not(None),
                     ActionExecution.claim_expires_at <= now,
                 )
                 .values(
@@ -400,41 +440,46 @@ class ActionExecutionService:
                 )
             )
             if changed.rowcount != 1:
+                db.rollback()
                 continue
-            attempt = (
-                db.query(ActionAttempt)
-                .filter(
-                    ActionAttempt.action_execution_id == execution.id,
-                    ActionAttempt.attempt_number == execution.attempt_count,
+
+            db.execute(
+                update(ActionAttempt)
+                .where(
+                    ActionAttempt.action_execution_id == exec_id,
+                    ActionAttempt.attempt_number == attempt_count,
                     ActionAttempt.status == ActionAttemptStatus.EXECUTING.value,
                 )
-                .first()
+                .values(
+                    status=ActionAttemptStatus.OUTCOME_UNKNOWN.value,
+                    completed_at=now,
+                    error_category="worker_interrupted",
+                    error_code="worker_interrupted",
+                    error_message=(
+                        "Worker stopped during delivery; provider outcome is unknown."
+                    ),
+                )
             )
-            if attempt:
-                attempt.status = ActionAttemptStatus.OUTCOME_UNKNOWN.value
-                attempt.completed_at = now
-                attempt.error_category = "worker_interrupted"
-                attempt.error_code = "worker_interrupted"
-                attempt.error_message = (
-                    "Worker stopped during delivery; provider outcome is unknown."
-                )
-            if status != ActionExecutionStatus.RETRY_SCHEDULED.value:
-                request = (
-                    db.get(ApprovalRequest, execution.approval_request_id)
-                    if execution.approval_request_id
-                    else None
-                )
-                if request and request.status == "resolving":
-                    request.status = "failed"
-                    request.resolved_at = now
-                    request.error_message = (
-                        "Action outcome unknown; manual review is required."
+            if (
+                status != ActionExecutionStatus.RETRY_SCHEDULED.value
+                and approval_request_id is not None
+            ):
+                db.execute(
+                    update(ApprovalRequest)
+                    .where(
+                        ApprovalRequest.id == approval_request_id,
+                        ApprovalRequest.status == "resolving",
                     )
-            reconciled += 1
-        if reconciled:
+                    .values(
+                        status="failed",
+                        resolved_at=now,
+                        error_message=(
+                            "Action outcome unknown; manual review is required."
+                        ),
+                    )
+                )
             db.commit()
-        else:
-            db.rollback()
+            reconciled += 1
         return reconciled
 
     @classmethod

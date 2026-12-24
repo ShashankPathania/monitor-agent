@@ -18,17 +18,37 @@ from src.modules.firecrawl_scraper import FirecrawlScraper
 logger = setup_logger(__name__)
 
 
+_EXPLICIT_SCHEME_URL_RE = re.compile(
+    r"(?<![@\w])(https?://[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?(?:[/?#][^\s]*)?)",
+    re.IGNORECASE,
+)
+_EXPLICIT_SCHEMELESS_URL_RE = re.compile(
+    r"(?<![@\w./-])((?:(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0)(?::\d+)?|[a-z0-9-]+:\d+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?)(?:[/?#][^\s]*)?)",
+    re.IGNORECASE,
+)
+_NON_DOMAIN_FILE_TLDS = {"html", "htm", "json", "xml", "csv", "txt", "pdf", "png", "jpg", "jpeg", "webp", "svg", "css", "js"}
+
+
 def _explicit_url(instruction: str) -> Optional[str]:
     """Extract a URL/domain supplied by the user instead of guessing one."""
-    match = re.search(
-        r"(?<![@\w])((?:https?://)?(?:(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0)(?::\d+)?|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:/[^\s]*)?)",
-        instruction,
-        re.IGNORECASE,
-    )
-    if not match:
+    if not instruction:
         return None
-    candidate = match.group(1).rstrip(".,!?;:)]}")
-    return normalize_url(candidate)
+
+    scheme_match = _EXPLICIT_SCHEME_URL_RE.search(instruction)
+    if scheme_match:
+        candidate = scheme_match.group(1).rstrip(".,!?;:)]}>\"'")
+        return normalize_url(candidate)
+
+    for match in _EXPLICIT_SCHEMELESS_URL_RE.finditer(instruction):
+        candidate = match.group(1).rstrip(".,!?;:)]}>\"'")
+        host_part = candidate.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if ":" not in host_part and "." in host_part:
+            tld = host_part.rsplit(".", 1)[-1].lower()
+            if tld in _NON_DOMAIN_FILE_TLDS:
+                continue
+        return normalize_url(candidate)
+
+    return None
 
 
 @dataclass
@@ -69,7 +89,7 @@ class AIAgent:
             OpenAI(
                 base_url=settings.OLLAMA_BASE_URL,
                 api_key="ollama",
-                timeout=30.0,
+                timeout=settings.OLLAMA_TIMEOUT_SECONDS,
             )
             if settings.OLLAMA_ENABLED
             else None
@@ -300,6 +320,7 @@ Respond ONLY with valid JSON and no additional text."""
                 max_tokens=1200,
             )
             content = (response.choices[0].message.content or "").strip()
+            content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL).strip()
             if not content:
                 raise ValueError("Ollama returned an empty response")
             if content.startswith("```"):

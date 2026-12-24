@@ -14,6 +14,7 @@ from core.approvals.proposal_snapshot import (
     load_approved_proposal,
     load_execution_proposal,
 )
+from core.platform_settings import is_global_automation_paused
 from db.base import SessionLocal
 from db.models import (
     ActionExecution,
@@ -22,6 +23,7 @@ from db.models import (
     MonitorChange,
     MonitorSite,
     MonitoringRun,
+    User,
 )
 from core.security.site_encryption import resolve_token
 
@@ -35,6 +37,8 @@ def process_due_action_retries(
     session = db or SessionLocal()
     processed = 0
     try:
+        if is_global_automation_paused(session):
+            return 0
         ActionExecutionService.reconcile_expired_claims(session)
         now = datetime.utcnow()
         execution_ids = [
@@ -58,6 +62,10 @@ def process_due_action_retries(
         session.commit()
         registry = build_default_registry()
         for execution_id in execution_ids:
+            if is_global_automation_paused(session):
+                break
+            if _is_retry_owner_paused(session, execution_id):
+                continue
             claimed = ActionExecutionService.claim_due(session, execution_id)
             if claimed is None:
                 continue
@@ -120,7 +128,7 @@ def _execute_retry(
     handler = registry.get(handler_name)
     if site is None or handler is None:
         return _failure(execution, "retry_dependencies_missing")
-    if not site.active:
+    if not site.active or site.archived_at is not None:
         return _failure(execution, "site_inactive")
 
     if not isinstance(site.actions_enabled, list):
@@ -251,6 +259,36 @@ def _execute_retry(
     if not isinstance(result, ActionResult):
         raise TypeError("Action handler returned an invalid result")
     return result, bool(handler.supports_idempotency)
+
+
+def _resolve_retry_owner_id(db: Session, execution: ActionExecution) -> Optional[int]:
+    context = execution.retry_context or {}
+    if context.get("source") == "mcp":
+        owner_id = context.get("owner_user_id")
+        if isinstance(owner_id, int) and not isinstance(owner_id, bool):
+            return owner_id
+    if execution.site_id is not None:
+        return (
+            db.query(MonitorSite.user_id)
+            .filter(MonitorSite.id == execution.site_id)
+            .scalar()
+        )
+    return None
+
+
+def _is_retry_owner_paused(db: Session, execution_id: int) -> bool:
+    execution = db.get(ActionExecution, execution_id)
+    if execution is None:
+        return False
+    owner_id = _resolve_retry_owner_id(db, execution)
+    if owner_id is None:
+        return False
+    paused = (
+        db.query(User.automation_paused)
+        .filter(User.id == owner_id)
+        .scalar()
+    )
+    return bool(paused)
 
 
 def _failure(execution: ActionExecution, code: str) -> tuple[ActionResult, bool]:

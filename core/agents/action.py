@@ -6,6 +6,8 @@ from core.agents.events import ReportEvent, ActionEvent
 from core.actions.registry import ActionHandlerRegistry
 from core.actions.base import ActionContext
 from core.actions.executions import ActionExecutionService
+from core.entities.comparison import EntityComparisonResult, evaluate_threshold
+from core.entities.intent import MonitoringIntent
 from db.models import MonitorSite
 
 
@@ -79,13 +81,34 @@ class ActionAgent:
 
     @staticmethod
     def _threshold_reached(site: MonitorSite, change: Optional[Any]) -> bool:
-        """Use an entity percentage for numeric monitors and presence for other monitors."""
+        """Evaluate thresholds against the intent's entity metric or content diff."""
         if change is None:
             return False
         reasoning = getattr(change, "agent_reasoning", None) or {}
+        raw_intent = reasoning.get("monitoring_intent")
+        raw_comp = reasoning.get("entity_comparison")
+        if isinstance(raw_intent, dict) and isinstance(raw_comp, dict):
+            intent = MonitoringIntent(**raw_intent)
+            comp = EntityComparisonResult(**raw_comp)
+            return evaluate_threshold(
+                intent,
+                comp,
+                float(getattr(change, "change_score", 0.0) or 0.0),
+                float(getattr(site, "threshold", 0.0) or 0.0),
+            )
+
         metric_type = reasoning.get("change_metric", "content")
         if metric_type == "meaningful_change":
             return bool(reasoning.get("metric_value"))
+        if metric_type == "entity_percent_unavailable":
+            return False
+        if metric_type == "entity_percent":
+            metric_val = reasoning.get("metric_value")
+            if metric_val is None:
+                return False
+            score = float(metric_val)
+            threshold = float(getattr(site, "threshold", 0.0) or 0.0)
+            return score > 0.0 if threshold == 0.0 else score >= threshold
         score = float(
             reasoning.get("metric_value")
             if reasoning.get("metric_value") is not None

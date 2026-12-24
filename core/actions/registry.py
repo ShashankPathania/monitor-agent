@@ -29,6 +29,7 @@ def build_default_registry() -> ActionHandlerRegistry:
     from core.actions.handlers.github import GitHubActionHandler
     from core.actions.handlers.n8n import N8NActionHandler
     from core.actions.handlers.webhook import WebhookActionHandler
+    from core.actions.handlers.google_sheets import GoogleSheetsActionHandler
 
     registry = ActionHandlerRegistry()
     for handler in (
@@ -38,6 +39,7 @@ def build_default_registry() -> ActionHandlerRegistry:
         GitHubActionHandler(),
         N8NActionHandler(),
         WebhookActionHandler(),
+        GoogleSheetsActionHandler(),
     ):
         registry.register(handler)
     return registry

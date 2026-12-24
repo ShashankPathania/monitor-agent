@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { Activity, LayoutDashboard, Globe, LogOut, Shield } from "lucide-react";
+import { Activity, CheckSquare, GitBranch, LayoutDashboard, Globe, LogOut, PauseCircle, Plug, Shield, ShieldAlert } from "lucide-react";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
@@ -11,6 +11,10 @@ import { api } from "@/lib/api";
 const NAV = [
   { href: "/overview", label: "Overview", icon: LayoutDashboard },
   { href: "/sites", label: "Sites", icon: Globe },
+  { href: "/workflows", label: "Workflows", icon: GitBranch },
+  { href: "/automations", label: "Automations", icon: PauseCircle },
+  { href: "/approvals", label: "Approvals", icon: CheckSquare },
+  { href: "/integrations", label: "Integrations", icon: Plug },
   { href: "/activity", label: "Activity", icon: Activity },
 ];
 
@@ -62,7 +66,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         {/* Nav */}
         <nav className="flex-1 px-2 py-3 space-y-0.5">
-          {[...NAV, ...(role === "admin" ? [{ href: "/admin", label: "Admin", icon: Shield }] : [])].map(({ href, label, icon: Icon }) => (
+          {[
+            ...NAV,
+            ...(role === "admin"
+              ? [
+                  { href: "/admin", label: "Admin", icon: Shield },
+                  { href: "/admin/automations", label: "Kill Switch", icon: ShieldAlert },
+                ]
+              : []),
+          ].map(({ href, label, icon: Icon }) => (
             <Link
               key={href}
               href={href}

@@ -16,6 +16,7 @@ from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session
 
 from api.deps import get_db, get_current_user
+from core.entities.intent import resolve_monitoring_intent
 from db.models import (
     ActionExecution,
     ActionExecutionStatus,
@@ -111,6 +112,7 @@ class SiteOut(BaseModel):
     created_at: datetime
     last_checked_at: Optional[datetime]
     last_change_score: Optional[float]
+    monitoring_intent: Optional[dict] = None
 
     class Config:
         from_attributes = True
@@ -153,6 +155,9 @@ class ChangeOut(BaseModel):
     change_metric: str = "content"
     metric_value: Optional[float] = None
     metric_label: str = "Content change"
+    entity_price: Optional[dict] = None
+    entity_comparison: Optional[dict] = None
+    monitoring_intent: Optional[dict] = None
     action_deliveries: List[ActionDeliveryOut] = Field(default_factory=list)
 
     class Config:
@@ -187,6 +192,9 @@ class DiffOut(BaseModel):
     change_metric: str = "content"
     metric_value: Optional[float] = None
     metric_label: str = "Content change"
+    entity_price: Optional[dict] = None
+    entity_comparison: Optional[dict] = None
+    monitoring_intent: Optional[dict] = None
 
 
 # ---------------------------------------------------------------------------
@@ -195,17 +203,38 @@ class DiffOut(BaseModel):
 
 @router.get("/sites", response_model=List[SiteOut])
 def list_sites(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return db.query(MonitorSite).filter(MonitorSite.user_id == user.id).order_by(MonitorSite.created_at.desc()).all()
+    return (
+        db.query(MonitorSite)
+        .filter(MonitorSite.user_id == user.id, MonitorSite.archived_at.is_(None))
+        .order_by(MonitorSite.created_at.desc())
+        .all()
+    )
 
 
 @router.post("/sites", response_model=SiteOut, status_code=201)
 def create_site(body: SiteCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    inferred_intent = resolve_monitoring_intent(body.instruction)
+    effective_threshold = body.threshold
+    if inferred_intent.threshold is not None and (
+        body.threshold is None or body.threshold <= 0 or "threshold" not in body.model_fields_set
+    ):
+        effective_threshold = inferred_intent.threshold
+
+    effective_use_case = body.use_case
+    if body.use_case == "general":
+        if inferred_intent.entity_type == "product":
+            effective_use_case = (
+                "ecommerce_stock"
+                if inferred_intent.metric_name == "availability"
+                else "ecommerce_pricing"
+            )
+
     site = MonitorSite(
         user_id=user.id,
         instruction=body.instruction,
-        threshold=body.threshold,
+        threshold=effective_threshold,
         schedule_cron=body.schedule_cron,
-        use_case=body.use_case,
+        use_case=effective_use_case,
         tags=body.tags,
         screenshot_enabled=body.screenshot_enabled,
         actions_enabled=["email"],
@@ -246,9 +275,12 @@ def update_site(
 
 @router.delete("/sites/{site_id}", status_code=204)
 def delete_site(site_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    site = _get_site_or_404(site_id, user.id, db)
-    db.delete(site)
-    db.commit()
+    site = _get_site_or_404(site_id, user.id, db, include_archived=True)
+    if site.archived_at is None or site.active:
+        site.active = False
+        if site.archived_at is None:
+            site.archived_at = datetime.utcnow()
+        db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +294,7 @@ def get_site_history(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    site = _get_site_or_404(site_id, user.id, db)
+    site = _get_site_or_404(site_id, user.id, db, include_archived=True)
     snapshots = (
         db.query(MonitorSnapshot)
         .filter(MonitorSnapshot.site_id == site_id)
@@ -277,8 +309,17 @@ def get_site_history(
         .limit(limit)
         .all()
     )
+    site_out = SiteOut.model_validate(site).model_copy(
+        update={
+            "monitoring_intent": resolve_monitoring_intent(
+                site.instruction,
+                site.url or "",
+                threshold=site.threshold,
+            ).model_dump()
+        }
+    )
     return SiteHistoryOut(
-        site=site,
+        site=site_out,
         snapshots=snapshots,
         changes=_changes_out(db, changes),
     )
@@ -311,6 +352,9 @@ def get_diff(
         change_metric=change.change_metric,
         metric_value=change.metric_value,
         metric_label=change.metric_label,
+        entity_price=(change.agent_reasoning or {}).get("entity_price"),
+        entity_comparison=(change.agent_reasoning or {}).get("entity_comparison"),
+        monitoring_intent=(change.agent_reasoning or {}).get("monitoring_intent"),
     )
 
 
@@ -397,8 +441,15 @@ def list_changes(
 @router.get("/stats", response_model=StatsOut)
 def get_stats(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     week_ago = datetime.utcnow() - timedelta(days=7)
-    sites = db.query(MonitorSite).filter(MonitorSite.user_id == user.id).all()
-    site_ids = [s.id for s in sites]
+    sites = (
+        db.query(MonitorSite)
+        .filter(MonitorSite.user_id == user.id, MonitorSite.archived_at.is_(None))
+        .all()
+    )
+    site_ids = [
+        s.id
+        for s in db.query(MonitorSite.id).filter(MonitorSite.user_id == user.id).all()
+    ]
 
     changes_this_week = db.query(MonitorChange).filter(
         MonitorChange.site_id.in_(site_ids),
@@ -584,6 +635,9 @@ def _changes_out(db: Session, changes: list[MonitorChange]) -> list[ChangeOut]:
                 update={
                     "alert_sent": email_sent,
                     "action_deliveries": deliveries,
+                    "entity_price": (change.agent_reasoning or {}).get("entity_price"),
+                    "entity_comparison": (change.agent_reasoning or {}).get("entity_comparison"),
+                    "monitoring_intent": (change.agent_reasoning or {}).get("monitoring_intent"),
                 }
             )
         )
@@ -608,7 +662,13 @@ def trigger_check(
         from db.base import SessionLocal as SL
         bg_db = SL()
         try:
-            bg_site = bg_db.query(MonitorSite).filter(MonitorSite.id == site_id).first()
+            bg_site = (
+                bg_db.query(MonitorSite)
+                .filter(MonitorSite.id == site_id, MonitorSite.archived_at.is_(None))
+                .first()
+            )
+            if bg_site is None:
+                return
             result = run_monitor_for_site(bg_site, bg_db)
             if result.get("change_detected"):
                 _broadcast(user.id, {
@@ -672,68 +732,24 @@ async def sse_stream(token: Optional[str] = None):
 # Screenshot & Visual Diff endpoints
 # ---------------------------------------------------------------------------
 
-@router.get("/sites/{site_id}/screenshots/{snapshot_id}")
-def get_screenshot(
-    site_id: int,
-    snapshot_id: int,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Return the raw screenshot PNG for a snapshot."""
-    site = _get_site_or_404(site_id, user.id, db)
-    snapshot = db.query(MonitorSnapshot).filter(
-        MonitorSnapshot.id == snapshot_id,
-        MonitorSnapshot.site_id == site_id,
-    ).first()
-    if not snapshot or not snapshot.screenshot_path:
-        raise HTTPException(status_code=404, detail="Screenshot not found")
-
-    from core.visual.storage import FileSystemScreenshotStorage
-    storage = FileSystemScreenshotStorage(".")
-    data = storage.load(snapshot.screenshot_path)
-    if data is None:
-        raise HTTPException(status_code=404, detail="Screenshot file missing")
-    return StreamingResponse(iter([data]), media_type="image/png")
-
-
-@router.get("/changes/{change_id}/visual-diff")
-def get_visual_diff(
-    change_id: int,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Return the visual diff overlay PNG for a change."""
-    change = db.query(MonitorChange).filter(MonitorChange.id == change_id).first()
-    if not change:
-        raise HTTPException(status_code=404, detail="Change not found")
-    # Ownership check via site
-    site = db.query(MonitorSite).filter(
-        MonitorSite.id == change.site_id,
-        MonitorSite.user_id == user.id,
-    ).first()
-    if not site:
-        raise HTTPException(status_code=403, detail="Not authorized")
-
-    if not change.visual_diff_path:
-        raise HTTPException(status_code=404, detail="Visual diff not found")
-
-    from core.visual.storage import FileSystemScreenshotStorage
-    storage = FileSystemScreenshotStorage(".")
-    data = storage.load(change.visual_diff_path)
-    if data is None:
-        raise HTTPException(status_code=404, detail="Visual diff file missing")
-    return StreamingResponse(iter([data]), media_type="image/png")
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_site_or_404(site_id: int, user_id: int, db: Session) -> MonitorSite:
-    site = db.query(MonitorSite).filter(
+def _get_site_or_404(
+    site_id: int,
+    user_id: int,
+    db: Session,
+    *,
+    include_archived: bool = False,
+) -> MonitorSite:
+    query = db.query(MonitorSite).filter(
         MonitorSite.id == site_id,
         MonitorSite.user_id == user_id,
-    ).first()
+    )
+    if not include_archived:
+        query = query.filter(MonitorSite.archived_at.is_(None))
+    site = query.first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
     return site

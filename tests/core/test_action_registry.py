@@ -14,4 +14,4 @@ def test_registry_finds_handler():
 def test_build_default_registry_registers_all_six_handlers():
     from core.actions.registry import build_default_registry
     registry = build_default_registry()
-    assert sorted(registry.list()) == ["email", "github", "n8n", "notion", "slack", "webhook"]
+    assert sorted(registry.list()) == ["email", "github", "google_sheets", "n8n", "notion", "slack", "webhook"]

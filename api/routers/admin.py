@@ -8,7 +8,12 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from api.deps import get_current_user, get_db
+from core.platform_settings import (
+    get_or_create_platform_settings,
+    set_global_automation_paused,
+)
 from db.models import (
+    ActionExecutionStatus,
     ApprovalRequest,
     ActionAttempt,
     ActionExecution,
@@ -16,6 +21,9 @@ from db.models import (
     MonitorSite,
     NotificationLog,
     User,
+    WorkflowDefinition,
+    WorkflowRun,
+    WorkflowRunStatus,
 )
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -151,3 +159,64 @@ def delete_user(
         db.delete(site)
     db.delete(user)
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Platform-Wide Global Automation Control (Admin-only)
+# ---------------------------------------------------------------------------
+
+class AdminAutomationStatusOut(BaseModel):
+    global_automation_paused: bool
+    updated_at: datetime
+    active_monitors_count: int
+    total_monitors_count: int
+    enabled_workflows_count: int
+    total_workflows_count: int
+    pending_workflow_runs_count: int
+    waiting_workflow_runs_count: int
+    running_workflow_runs_count: int
+    retry_scheduled_actions_count: int
+    users_paused_count: int
+
+
+def _build_admin_automation_status(db: Session) -> AdminAutomationStatusOut:
+    settings_row = get_or_create_platform_settings(db)
+    return AdminAutomationStatusOut(
+        global_automation_paused=bool(settings_row.global_automation_paused),
+        updated_at=settings_row.updated_at,
+        active_monitors_count=db.query(MonitorSite).filter(MonitorSite.active.is_(True), MonitorSite.archived_at.is_(None)).count(),
+        total_monitors_count=db.query(MonitorSite).filter(MonitorSite.archived_at.is_(None)).count(),
+        enabled_workflows_count=db.query(WorkflowDefinition).filter(WorkflowDefinition.enabled.is_(True)).count(),
+        total_workflows_count=db.query(WorkflowDefinition).count(),
+        pending_workflow_runs_count=db.query(WorkflowRun).filter(WorkflowRun.status == WorkflowRunStatus.PENDING.value).count(),
+        waiting_workflow_runs_count=db.query(WorkflowRun).filter(WorkflowRun.status == WorkflowRunStatus.WAITING.value).count(),
+        running_workflow_runs_count=db.query(WorkflowRun).filter(WorkflowRun.status == WorkflowRunStatus.RUNNING.value).count(),
+        retry_scheduled_actions_count=db.query(ActionExecution).filter(ActionExecution.status == ActionExecutionStatus.RETRY_SCHEDULED.value).count(),
+        users_paused_count=db.query(User).filter(User.automation_paused.is_(True)).count(),
+    )
+
+
+@router.get("/automation/status", response_model=AdminAutomationStatusOut)
+def get_admin_automation_status(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    return _build_admin_automation_status(db)
+
+
+@router.post("/automation/pause-all", response_model=AdminAutomationStatusOut)
+def admin_pause_all_automation(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    set_global_automation_paused(db, True)
+    return _build_admin_automation_status(db)
+
+
+@router.post("/automation/resume-all", response_model=AdminAutomationStatusOut)
+def admin_resume_all_automation(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    set_global_automation_paused(db, False)
+    return _build_admin_automation_status(db)
